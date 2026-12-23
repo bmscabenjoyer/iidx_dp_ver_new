@@ -91,6 +91,13 @@ def _active_holds_at_start(ev: ChartEvents, start_ms: float) -> list[tuple[bool,
     return state
 
 
+def _format_bpm(value: float) -> str:
+    """Format BPM without trailing noise, keeping fractional precision when needed."""
+    if abs(value - round(value)) < 1e-9:
+        return str(int(round(value)))
+    return f"{value:g}"
+
+
 def render_passage_svg(
     ev: ChartEvents,
     start_beat: float,
@@ -129,7 +136,11 @@ def render_passage_svg(
             cur_bpm = float(sv)
         elif sb < end_beat:
             bpm_in_win.append((float(sb), float(sv)))
-    bpm_label = f"BPM {cur_bpm:.0f}" if not bpm_in_win else f"BPM {cur_bpm:.0f}→{bpm_in_win[-1][1]:.0f}"
+    bpm_sequence: list[float] = [cur_bpm]
+    for _, sv in bpm_in_win:
+        if sv != bpm_sequence[-1]:
+            bpm_sequence.append(sv)
+    bpm_label = "BPM " + "→".join(_format_bpm(v) for v in bpm_sequence)
     header = f"{bpm_label} | {dur_sec:.2f}s"
     if title and not blind:
         header = f"{title} ({header})"
@@ -176,7 +187,10 @@ def render_passage_svg(
             f'<line x1="{p1_left:.1f}" y1="{y:.1f}" x2="{p2_right:.1f}" y2="{y:.1f}" '
             f'stroke="#22c55e" stroke-width="1.2" stroke-dasharray="3,2"/>'
         )
-        parts.append(f'<text x="{p2_right - 2:.1f}" y="{y - 2:.1f}" fill="#4ade80" font-size="8" text-anchor="end">{sv:.0f}</text>')
+        parts.append(
+            f'<text x="{p2_right - 2:.1f}" y="{y - 2:.1f}" fill="#4ade80" font-size="8" '
+            f'text-anchor="end">{_format_bpm(sv)}</text>'
+        )
 
     # Draw holds first (under taps), then tap/endpoint bars.
     lo = int(np.searchsorted(ev.times_ms, start_ms, side="left")) if len(ev) > 0 else 0
@@ -231,6 +245,13 @@ def render_passage_svg(
                     f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.6"/>'
                 )
 
+            if (val & int(HOLD_END)) and (val & int(HOLD_START)):
+                # Coincident release/re-press: mark the junction distinctly from endpoints.
+                parts.append(
+                    f'<line x1="{lx:.1f}" y1="{y:.1f}" x2="{lx + lw:.1f}" y2="{y:.1f}" '
+                    f'stroke="#22d3ee" stroke-width="2.0" data-role="hold-junction"/>'
+                )
+
         if holding:
             y0 = beat_to_y(open_beat)
             y1 = beat_to_y(end_beat)
@@ -281,9 +302,11 @@ def write_blind_ab_packet(
         right_svg = item.cand_a_svg if swap else item.cand_b_svg
         left_sys = system_b_name if swap else system_a_name
         right_sys = system_a_name if swap else system_b_name
+        public_id = f"item_{idx + 1:03d}"
         key_records.append(
             {
                 "item_id": item.item_id,
+                "public_item_id": public_id,
                 "left_system": left_sys,
                 "right_system": right_sys,
                 "query_meta": item.query_meta,
@@ -293,8 +316,8 @@ def write_blind_ab_packet(
         )
         cards_html.append(
             f"""
-            <section class="card" data-item="{html.escape(item.item_id)}">
-              <h3>Item {idx + 1}: {html.escape(item.item_id)}</h3>
+            <section class="card" data-item="{public_id}">
+              <h3>Item {idx + 1}: {public_id}</h3>
               <div class="row">
                 <div class="col"><div class="lbl">Query</div>{item.query_svg}</div>
                 <div class="col"><div class="lbl">Candidate Left</div>{left_svg}</div>
@@ -356,3 +379,100 @@ def write_blind_ab_packet(
         encoding="utf-8",
     )
     return html_path, key_path
+
+
+def build_blind_ab_packet_from_rankings(
+    corpus,
+    query_specs,
+    cand_a_specs,
+    cand_b_specs,
+    *,
+    system_a_name: str,
+    system_b_name: str,
+    out_dir: str | Path,
+    seed: int = 42,
+) -> tuple[Path, Path]:
+    """Render ranked passages blindly and write a blind A/B judging packet."""
+    if not (len(query_specs) == len(cand_a_specs) == len(cand_b_specs)):
+        raise ValueError("query_specs, cand_a_specs, and cand_b_specs must have equal lengths")
+
+    def render_spec(spec, event_cache: dict[int, ChartEvents]) -> str:
+        chart_idx = int(spec.chart_idx)
+        if chart_idx not in event_cache:
+            event_cache[chart_idx] = corpus.events(chart_idx)
+        # Always render blind: chart titles and other identifying metadata must not leak.
+        return render_passage_svg(
+            event_cache[chart_idx],
+            spec.start_beat,
+            spec.end_beat,
+            title="",
+            blind=True,
+        )
+
+    def meta(spec) -> dict:
+        return {
+            "chart_id": spec.chart_id,
+            "chart_idx": int(spec.chart_idx),
+            "source": spec.source,
+            "start_beat": float(spec.start_beat),
+            "end_beat": float(spec.end_beat),
+        }
+
+    event_cache: dict[int, ChartEvents] = {}
+    items: list[BlindABItem] = []
+    for i, (q, a, b) in enumerate(zip(query_specs, cand_a_specs, cand_b_specs)):
+        items.append(
+            BlindABItem(
+                item_id=f"{q.chart_id}:{q.start_beat:g}-{q.end_beat:g}:{i}",
+                query_svg=render_spec(q, event_cache),
+                cand_a_svg=render_spec(a, event_cache),
+                cand_b_svg=render_spec(b, event_cache),
+                query_meta=meta(q),
+                cand_a_meta=meta(a),
+                cand_b_meta=meta(b),
+            )
+        )
+    return write_blind_ab_packet(
+        items,
+        system_a_name=system_a_name,
+        system_b_name=system_b_name,
+        out_dir=out_dir,
+        seed=seed,
+    )
+
+
+def score_blind_ab_votes(votes_jsonl_path: str | Path, answer_key_path: str | Path) -> dict[str, int]:
+    """Aggregate blind A/B vote JSONL into system A/B win counts and ties."""
+    key_data = json.loads(Path(answer_key_path).read_text(encoding="utf-8"))
+    votes: dict[str, str | None] = {}
+    votes_path = Path(votes_jsonl_path)
+    if votes_path.exists():
+        for line in votes_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            item_key = row.get("public_item_id", row.get("item_id"))
+            if item_key is not None:
+                votes[str(item_key)] = row.get("choice")
+
+    summary = {"wins_a": 0, "wins_b": 0, "ties": 0, "neither": 0, "unanswered": 0}
+    for record in key_data.get("items", []):
+        item_key = str(record.get("public_item_id", record.get("item_id")))
+        choice = votes.get(item_key)
+        if choice == "left":
+            if record.get("left_system") == key_data.get("system_a"):
+                summary["wins_a"] += 1
+            else:
+                summary["wins_b"] += 1
+        elif choice == "right":
+            if record.get("right_system") == key_data.get("system_a"):
+                summary["wins_a"] += 1
+            else:
+                summary["wins_b"] += 1
+        elif choice == "tie":
+            summary["ties"] += 1
+        elif choice == "neither":
+            summary["neither"] += 1
+        else:
+            summary["unanswered"] += 1
+    return summary
