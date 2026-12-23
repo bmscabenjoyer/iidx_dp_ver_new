@@ -45,3 +45,30 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
   - **Stair direction & trill vs. jack:** Pure MAE `local_cnn` strongly captures holds, denim, scratch landings, tempo, and cross-hand sync, but is weaker on stair direction (`1/3`) and trill vs. jack (`1/3`) without `explicit` or contrastive supervision.
   - **OOD `bms_delta` context plateau:** `local_cnn` transfers strongly zero-shot to `bms_delta`, while `context_tr` is flat—motivating a controlled `+BMS δ` ablation (`Run 2`).
 - **Decision:** **Adopted** onto `main` as the validated Stage 1 pretraining backbone across 3 seeds (`±0.004` std, beating both `B0` and `B1` on Tier 1 and Tier 2 `iidx_dp`). Follow-up ablations (`centering/whitening`, `+BMS δ`, Stage 2 contrastive, and Tier 3 blind A/B judging) will branch from `main`.
+
+### Run 2: Controlled `+BMS δ` Source-Mix Ablation (`iidx_dp + bms_delta`)
+
+- **ID / Branch:** `main` (`0cc03ef`, CLI-only ablation `--sources iidx_dp bms_delta`)
+- **Date:** `2026-12-24`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), trained on `train` (`1,730` `iidx_dp` + `536` `bms_delta` = `2,266` charts, `23.7%` BMS), evaluated on `val` (`7,722` `iidx_dp` + `1,362` `bms_delta` passages; `test` sealed)
+- **Change & Hypothesis:** Add strict `BMS δ` charts (`+536` train charts, unweighted uniform chart sampling) with all model/training hyperparameters matched to Run 1 (`10,000` steps, `batch_size=32`, `lr=3e-4`). Hypothesis: extra training diversity improves OOD `bms_delta` `context_tr` retrieval and/or regularizes `iidx_dp` representations without degrading IIDX hold/scratch features.
+- **Baseline:** Run 1 (`--sources iidx_dp`, matched 10,000 steps, seeds `42, 43, 44`)
+- **Seeds:** `42, 43, 44`
+- **Results (strictly separated by evidence type):**
+  - *Reconstruction loss:* `train` ended `0.0801–0.1070` (vs. Run 1 `0.0580–0.0629`); mixed `val_loss` best `0.0774–0.1063` (not directly comparable to Run 1 `iidx_dp`-only `val_loss` `0.1115–0.1238` due to different `val` source mix).
+  - *Tier 1 synthetic probes (regressed on every learned axis):*
+    - 1H `local_cnn`: `0.7778 ± 0.0907` → **`0.7037 ± 0.0524`** (`-0.0741`, margin `+0.0746 → +0.0565`; hold CN/HCN margins dropped, fast scratch landing `3/3 → 2/3`, trill vs. jack `1/3 → 0/3`).
+    - 2H `local_cnn`: `1.0000 ± 0.0000` → **`0.8000 ± 0.0000`** (`-0.2000`, margin `+0.0481 → +0.0303`; wide vs. narrow spread `3/3 → 0/3`).
+    - 2H `context_tr`: `0.8667 ± 0.0943` → **`0.8000 ± 0.0000`** (`-0.0667`).
+  - *Tier 2 real `val` proxy retrieval (`iidx_dp`, `7,686` queries):*
+    - 1H `local_cnn`: `R@1 0.3102 ± 0.0114` (`-0.0067`), `MRR 0.4597 ± 0.0103` (`-0.0050`).
+    - 2H `local_cnn`: `R@1 0.3632 ± 0.0160` (`-0.0041`), `MRR 0.5151 ± 0.0143` (`+0.0007`).
+    - 2H `context_tr`: `R@1 0.3757 ± 0.0146` (`-0.0019`), `MRR 0.5216 ± 0.0152` (`-0.0005`).
+    - Cross-seed std increased ~3× (`±0.004` → `±0.015`).
+  - *Tier 2 real `val` proxy retrieval (`bms_delta`, `1,316` queries):*
+    - 1H `local_cnn`: `R@1 0.6229 ± 0.0015` (`+0.0041`), `MRR 0.7389 ± 0.0027` (`+0.0016`).
+    - 2H `local_cnn`: `R@1 0.6651 ± 0.0121` (`-0.0020`), `MRR 0.7721 ± 0.0090` (`-0.0007`).
+    - 2H `context_tr`: `R@1 0.6608 ± 0.0213` (`-0.0005`), `MRR 0.7656 ± 0.0172` (`+0.0006`).
+- **Key Takeaways:**
+  - Unweighted `BMS δ` mixing diluted IIDX-specific hold (`HCN`/`CN`), scratch-landing, and two-hand spread representations (matching the prior BMS-skew lesson in [GOALS.md](GOALS.md)) and tripled cross-seed variance on `iidx_dp` `val` without improving `bms_delta` `val` retrieval over Run 1's zero-shot transfer.
+- **Decision:** **Rejected** unweighted `+BMS δ` pretraining. Keep `--sources iidx_dp` (Run 1) as the default pretraining source mix.
