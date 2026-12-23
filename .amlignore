@@ -1,0 +1,10 @@
+data/
+.venv/
+runs/
+weights/
+.git/
+__pycache__/
+*.pt
+*.pth
+*.npz
+*.parquet

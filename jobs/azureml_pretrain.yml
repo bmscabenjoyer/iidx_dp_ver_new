@@ -3,6 +3,13 @@
 # Example submission:
 #   az ml job create -f jobs/azureml_pretrain.yml \
 #     --resource-group <RESOURCE_GROUP> --workspace-name <WORKSPACE>
+#
+# Optional resume (full state from a previous run mounted under outputs):
+#   append `--resume --checkpoint ${{outputs.run_dir}}/latest.pt` to `command`.
+#
+# Optional DDP: set `resources.instance_count` > 1 and launch with torchrun, e.g.
+#   `torchrun --nproc_per_node=<GPUS_PER_NODE> -m iidx_dp.pretrain ...`
+# Rank 0 writes checkpoints/metrics while all ranks run DDP gradient sync.
 
 $schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
 type: command
@@ -20,6 +27,8 @@ command: >-
   --batch-size 32
   --lr 3e-4
   --amp auto
+  --eval-every 500
+  --val-loss-batches 16
 inputs:
   corpus:
     type: uri_folder
