@@ -15,4 +15,33 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
 
 ## Log
 
-_No experiments run in this repository yet._
+### Run 1: Stage 1 Masked Span Reconstruction (`1D CNN + Light Transformer`, `iidx_dp` Only)
+
+- **ID / Branch:** `exp/cnn-transformer-mae`
+- **Date:** `2026-12-23`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), trained on `train` (`iidx_dp` only, `1,730` charts), evaluated on `val` (`7,722` `iidx_dp` + `1,362` `bms_delta` 4-bar passages; `test` sealed)
+- **Change & Hypothesis:** Pretrain a `2.34M`-param shared-stem canonical `10 ms → 80 ms` 1D CNN + 4-layer side-aware RoPE Transformer via zero-leakage pre-CNN span masking (`400–1,200 ms`, `35%` masked, `70%` joint / `30%` single-hand) for `10,000` steps (`batch_size=32`, `lr=3e-4`, FP16 AMP). Hypothesis: MAE pretraining improves one-hand and two-hand retrieval representations over both explicit descriptors (`B0`) and the untrained architecture (`B1`).
+- **Baseline:**
+  - `B0`: Explicit canonical one-hand (`31`-dim) and mirror-invariant two-hand (`69`-dim) descriptors (`train`-fitted z-score scalers)
+  - `B1`: Untrained random-init `DPChartEncoder` (`seed 42`) evaluated under the identical multi-axis protocol
+- **Seeds:** `42, 43, 44`
+- **Results (strictly separated by evidence type):**
+  - *Reconstruction loss (`train` / `val` MAE):* converged consistently across all 3 seeds (`train` `~1.30 → ~0.060`, `val_loss` `0.232 → best 0.1115–0.1238` at steps `4000–9500`, `end 0.1198–0.1340`).
+  - *Tier 1 synthetic probes (tempo-controlled):*
+    - 1H `local_cnn`: `0.2222` (`B1`) → **`0.7778 ± 0.0907`** (margin `-0.0020 → +0.0746 ± 0.0281`); 1H `combined`: `0.8889` (`B0`/`B1`) → **`0.9630 ± 0.0524`** (2/3 seeds `9/9`).
+    - 2H `local_cnn`: `1.0000` (`B1`, margin `+0.0107`) → **`1.0000 ± 0.0000`** (margin `+0.0481 ± 0.0276`); 2H `context_tr`: `0.6000` (`B1`) → **`0.8667 ± 0.0943`** (margin `-0.0065 → +0.0062 ± 0.0049`).
+  - *Tier 2 real `val` proxy retrieval (`iidx_dp`, `7,686` tempo-controlled queries):*
+    - 1H `local_cnn`: `R@1 0.3169 ± 0.0045`, `R@5 0.6470 ± 0.0050`, `MRR 0.4647 ± 0.0038` (vs. `B1` `0.2710 / 0.4057` and `B0` `0.1993 / 0.2946`).
+    - 2H `local_cnn`: `R@1 0.3673 ± 0.0047`, `R@5 0.6970 ± 0.0055`, `MRR 0.5144 ± 0.0045` (vs. `B1` `0.2929 / 0.4285`).
+    - 2H `context_tr`: **`R@1 0.3777 ± 0.0039`, `R@5 0.7013 ± 0.0074`, `MRR 0.5221 ± 0.0045`** (vs. `B1` `0.3316 / 0.4771` and `B0` `0.3123 / 0.4155`); `mirror_mean_cos = 1.0000`.
+    - 2H `combined`: `R@1 0.3659 ± 0.0120`, `MRR 0.4758 ± 0.0126`.
+  - *Tier 2 real `val` proxy retrieval (`bms_delta`, `1,316` queries, zero-shot OOD):*
+    - 1H `local_cnn`: `R@1 0.6188 ± 0.0147`, `MRR 0.7373 ± 0.0086` (vs. `B1` `0.5874 / 0.7104`).
+    - 2H `local_cnn`: `R@1 0.6672 ± 0.0134`, `MRR 0.7728 ± 0.0104` (vs. `B1` `0.6049 / 0.7218`).
+    - 2H `context_tr`: `R@1 0.6614 ± 0.0081`, `MRR 0.7651 ± 0.0038` (flat vs. `B1` `0.6603 / 0.7691`).
+  - *Tier 3 human judging:* Not yet run (queued next: blind A/B `Stage 1 MAE` vs. `B0`).
+- **Key Takeaways:**
+  - **Anisotropy / cosine scale mismatch:** Raw pooled MAE embeddings have narrow cosine spreads (`margin ~0.006–0.05`) compared to z-scored `explicit` descriptors (`margin ~0.36–0.46`), causing `combined` to be dominated by `explicit` and underperform `context_tr` alone on Tier 2 (`0.4758` vs. `0.5221` MRR). Fix candidates: train-fitted centering/whitening of learned axes before combining, and/or Stage 2 contrastive alignment.
+  - **Stair direction & trill vs. jack:** Pure MAE `local_cnn` strongly captures holds, denim, scratch landings, tempo, and cross-hand sync, but is weaker on stair direction (`1/3`) and trill vs. jack (`1/3`) without `explicit` or contrastive supervision.
+  - **OOD `bms_delta` context plateau:** `local_cnn` transfers strongly zero-shot to `bms_delta`, while `context_tr` is flat—motivating a controlled `+BMS δ` ablation (`Run 2`).
+- **Decision:** **Adopted** onto `main` as the validated Stage 1 pretraining backbone across 3 seeds (`±0.004` std, beating both `B0` and `B1` on Tier 1 and Tier 2 `iidx_dp`). Follow-up ablations (`centering/whitening`, `+BMS δ`, Stage 2 contrastive, and Tier 3 blind A/B judging) will branch from `main`.

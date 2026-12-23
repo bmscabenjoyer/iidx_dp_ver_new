@@ -15,6 +15,7 @@ Record confirmed decisions here so future sessions do not re-litigate settled ch
 | 2026-12-23 | Include `DP10 + DP11 + DP12 + strict BMS δ` (3,196 charts) in the default corpus build while preserving `v14` song-to-split assignments; keep `DBR SP` separate/excluded. | Adds 976 IIDX DP10 charts offline without breaking DP11+DP12 split comparability or introducing DBR SP scratch/overlap skew. |
 | 2026-12-23 | Adopt a `10 ms` (100 Hz) physical-time canonical-hand grid (`8×` stride → `80 ms` tokens), `16.0 s` pretraining crops, and `4-bar` (`16-beat`) bar-aligned retrieval passages. | Yields `0.000%` same-lane collisions on `train`, preserves `<18 ms` `zure`, holds, and BPM-in-rest continuity, and aligns `80 ms` tokens with fast DP12 16th-note streams. |
 | 2026-12-23 | Validate retrieval first using multi-axis factorized similarity (`local_cnn`, `context_tr`, `explicit`) across 3 separated tiers: synthetic probes, tempo-controlled `val` proxy probes (split by source), and blind A/B SVG judging. | Avoids zero-sum single-vector collapse, enforces tempo-controlled baselines, and keeps evidence types strictly separated while `test` remains sealed. |
+| 2026-12-23 | Adopt the shared-stem canonical 1D CNN + 4-layer side-aware RoPE Transformer (`DPChartEncoder`, `2.34M` params) pretrained with Stage 1 mixed joint/single-hand Masked Span Reconstruction (`iidx_dp` baseline) onto `main`. | Verified across 3 seeds (`42, 43, 44`) on `val` (`iidx_dp` 2H `context_tr` `R@1 0.3777 ± 0.0039` / `MRR 0.5221 ± 0.0045` vs. `B1` `0.3316 / 0.4771` and `B0` `0.3123 / 0.4155`, exact mirror invariance `1.0000`). See [EXPERIMENTS.md](EXPERIMENTS.md) for anisotropy and OOD `bms_delta` follow-ups. |
 
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)
 
@@ -29,6 +30,7 @@ These preferences were stated by the user during `iidx_dp_production` work. They
 
 ## Open Questions
 
-- First modeling architecture and which goal to build end-to-end first (baseline vs. representation learning vs. difficulty).
+- Multi-axis calibration (mean-centering/whitening learned MAE axes vs. Stage 2 contrastive alignment) and Tier 3 blind A/B human play-feel validation.
+- Controlled `+BMS δ` pretraining ablation and downstream difficulty/segmentation heads on top of the adopted backbone.
 - Documentation language preference if Korean docs are preferred later.
 - License and GitHub visibility / remote repository.
