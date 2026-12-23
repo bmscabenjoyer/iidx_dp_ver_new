@@ -22,6 +22,17 @@ class SpanMaskConfig:
     max_span_frames: int = 120  # 1200 ms at 10 ms/frame
     joint_prob: float = 0.70    # ~70% both-hand spans, ~30% single-hand spans
 
+    def __post_init__(self) -> None:
+        if not (0.0 < self.mask_ratio < 1.0):
+            raise ValueError(f"mask_ratio must be in (0, 1), got {self.mask_ratio}")
+        if not (1 <= self.min_span_frames <= self.max_span_frames):
+            raise ValueError(
+                f"min_span_frames={self.min_span_frames} and max_span_frames={self.max_span_frames} "
+                "must satisfy 1 <= min_span_frames <= max_span_frames"
+            )
+        if not (0.0 <= self.joint_prob <= 1.0):
+            raise ValueError(f"joint_prob must be in [0, 1], got {self.joint_prob}")
+
 
 def sample_span_masks(
     n_frames: int,
@@ -31,8 +42,6 @@ def sample_span_masks(
     """Sample `(mask_1p, mask_2p)` boolean arrays of shape `(n_frames,)`."""
     if n_frames <= 0:
         raise ValueError(f"n_frames must be positive, got {n_frames}")
-    if not (0.0 < cfg.mask_ratio < 1.0):
-        raise ValueError(f"mask_ratio must be in (0, 1), got {cfg.mask_ratio}")
 
     mask_1p = np.zeros(n_frames, dtype=bool)
     mask_2p = np.zeros(n_frames, dtype=bool)
@@ -57,6 +66,13 @@ def sample_span_masks(
                 mask_1p[start:end] = True
             else:
                 mask_2p[start:end] = True
+
+    # Short crops can otherwise be fully masked; keep at least one visible frame per hand.
+    if n_frames >= 2:
+        if mask_1p.all():
+            mask_1p[int(rng.integers(0, n_frames))] = False
+        if mask_2p.all():
+            mask_2p[int(rng.integers(0, n_frames))] = False
 
     return mask_1p, mask_2p
 
