@@ -151,7 +151,8 @@ def _resolve_amp_config(amp: str, device_type: str) -> tuple[bool, torch.dtype]:
             return True, torch.bfloat16
         return False, torch.float32
     if amp == "auto":
-        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        # Require native Ampere+ (sm_80+) BF16; use native TensorCore FP16 on Turing/T4 (sm_75).
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8 and torch.cuda.is_bf16_supported():
             return True, torch.bfloat16
         return True, torch.float16
     if amp == "bf16":

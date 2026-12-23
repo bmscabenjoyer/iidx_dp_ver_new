@@ -462,7 +462,7 @@ def _masked_mean_max_pool(seq: torch.Tensor, mask: torch.Tensor) -> torch.Tensor
     m = mask.bool().unsqueeze(-1)  # (B, L, 1)
     denom = m.sum(dim=1).clamp(min=1).to(seq.dtype)
     mean_p = (seq * m.to(seq.dtype)).sum(dim=1) / denom
-    max_p = seq.masked_fill(~m, -1e9).max(dim=1).values
+    max_p = seq.masked_fill(~m, torch.finfo(seq.dtype).min).max(dim=1).values
     has_valid = m.any(dim=1)  # (B, 1)
     max_p = torch.where(has_valid, max_p, torch.zeros_like(max_p))
     return torch.cat([mean_p, max_p], dim=-1)
