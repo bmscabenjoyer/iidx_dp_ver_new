@@ -1,0 +1,34 @@
+# Sanitized Azure ML command job template for Stage 1 MAE pretraining.
+# Replace all <PLACEHOLDER> values before submission; never commit real IDs.
+# Example submission:
+#   az ml job create -f jobs/azureml_pretrain.yml \
+#     --resource-group <RESOURCE_GROUP> --workspace-name <WORKSPACE>
+
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+type: command
+display_name: iidx-dp-stage1-mae-seed42
+experiment_name: iidx-dp-pretrain-stage1
+code: ..
+command: >-
+  python -m iidx_dp.pretrain
+  --corpus ${{inputs.corpus}}
+  --out-dir ${{outputs.run_dir}}
+  --sources iidx_dp
+  --seed 42
+  --steps 10000
+  --warmup-steps 500
+  --batch-size 32
+  --lr 3e-4
+  --amp auto
+inputs:
+  corpus:
+    type: uri_folder
+    path: azureml:<DATA_ASSET>:<DATA_VERSION>
+outputs:
+  run_dir:
+    type: uri_folder
+    mode: rw_mount
+environment: azureml:<ENVIRONMENT>:<ENV_VERSION>
+compute: azureml:<COMPUTE_CLUSTER>
+resources:
+  instance_count: 1
