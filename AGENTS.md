@@ -32,8 +32,8 @@ Optimize for a human reader understanding the code on the first pass:
 
 Commit history is a primary deliverable of this repository:
 
-- **One logical change per commit.** Do not mix formatting, refactors, new features, unrelated docs churn, or experimental code in a single commit.
-- **Readable commit messages:** Short imperative subject (`Add canonical hand coordinate transform`, not `misc fixes` or `update`). Add a concise body explaining *why* and key tradeoffs whenever the motivation is not obvious from the diff.
+- **One concern per commit.** Strictly keep each commit to a single concern—do not mix formatting, refactors, new features, unrelated docs churn, or experimental code. Split multi-fix worker outputs into separate commits rather than bundling them, aiming for ≤250–300 changed lines per commit where practical.
+- **Readable commit messages:** Short imperative subject (`Add canonical hand coordinate transform`, not `misc fixes` or `update`). On every non-trivial commit, always include a concise 2–3 line body explaining *why* the change was made and any key tradeoffs.
 - **Branches:**
   - `main`: always clean, tested, and readable; contains only adopted code.
   - `feat/<topic>`: new accepted components or infrastructure.
@@ -74,7 +74,7 @@ Commit history is a primary deliverable of this repository:
 
 ## Worker Delegation (`dsh` / `deepseek-flash`)
 
-When it saves context or speeds up bounded work, delegate self-contained subtasks to **DeepSeek Harness (`dsh --profile headless`)** running `deepseek-flash` via [tools/dsh/run.sh](tools/dsh/run.sh). It applies lean overlays (`tools/dsh/worker-{off,low,high}.patch.yml`) that disable unused `dsh-base` tools (web, subagents, workflows, todos, goals, skills, jobs) and `session-title-llm`, prune large tool outputs, cap `maxTokens`, and keep full `--json`/stderr logs in `/tmp/dsh-workers/`.
+**Default to proactively delegating** bounded subtasks—synthetic unit tests, independent modules, read-only code audits, and narrowly scoped fixes—to **DeepSeek Harness (`dsh --profile headless`)** running `deepseek-flash` via [tools/dsh/run.sh](tools/dsh/run.sh) instead of implementing them inline, without waiting for reminders. It applies lean overlays (`tools/dsh/worker-{off,low,high}.patch.yml`) that disable unused `dsh-base` tools (web, subagents, workflows, todos, goals, skills, jobs) and `session-title-llm`, prune large tool outputs, cap `maxTokens`, and keep full `--json`/stderr logs in `/tmp/dsh-workers/`.
 
 ```bash
 tools/dsh/run.sh --tier off|low|high --mode read-only|workspace-write \
