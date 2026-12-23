@@ -247,6 +247,82 @@ class TestPretrain(unittest.TestCase):
         use_amp, _ = self.pretrain._resolve_amp_config("none", "cpu")
         self.assertFalse(use_amp)
 
+    def test_run_retrieval_evaluation_fits_and_saves_mean_center_calibrator(self) -> None:
+        from iidx_dp.calibration import AxisCenterCalibrator
+        from iidx_dp.corpus import Corpus
+
+        # Build a tiny synthetic corpus with 8-bar charts so 4-bar passages exist in train & val.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "corpus"
+            root.mkdir(parents=True, exist_ok=True)
+            charts = []
+            for i, (cid, split) in enumerate(
+                (("tr_0", "train"), ("tr_1", "train"), ("va_0", "val"), ("va_1", "val"), ("te_0", "test"))
+            ):
+                beats = np.arange(0.0, 32.0, 0.5, dtype=np.float64)  # 8 bars (64 events)
+                n_ev = len(beats)
+                lanes = np.zeros((n_ev, RAW_DP_LANES), dtype=np.uint8)
+                lanes[:, 1 + (i % 7)] = TAP
+                lanes[:, 8 + ((i + 2) % 7)] = TAP
+                times = beats * (60_000.0 / 150.0)
+                meta = _make_row(cid, f"grp_{i}", split, cid, n_ev)
+                charts.append((meta, lanes, times, beats, np.array([0.0]), np.array([150.0])))
+
+            offsets, bpm_offsets = [0], [0]
+            all_l, all_t, all_b, all_bb, all_bv = [], [], [], [], []
+            for meta, lanes, times, beats, bb, bv in charts:
+                all_l.append(lanes)
+                all_t.append(times)
+                all_b.append(beats)
+                all_bb.append(bb)
+                all_bv.append(bv)
+                offsets.append(offsets[-1] + len(lanes))
+                bpm_offsets.append(bpm_offsets[-1] + len(bb))
+
+            pd.DataFrame([m for m, *_ in charts]).to_parquet(root / "charts.parquet", index=False)
+            np.savez_compressed(
+                root / "events.npz",
+                offsets=np.array(offsets, dtype=np.int64),
+                lanes=np.concatenate(all_l, axis=0),
+                times_ms=np.concatenate(all_t),
+                beats=np.concatenate(all_b),
+                bpm_offsets=np.array(bpm_offsets, dtype=np.int64),
+                bpm_beats=np.concatenate(all_bb),
+                bpm_values=np.concatenate(all_bv),
+            )
+            (root / "dataset_info.json").write_text(
+                json.dumps({"schema_version": SCHEMA_VERSION, "charts": len(charts)}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            lines = [
+                f"{hashlib.sha256((root / name).read_bytes()).hexdigest()}  {name}\n"
+                for name in sorted(p.name for p in root.iterdir() if p.is_file())
+            ]
+            (root / "MANIFEST.sha256").write_text("".join(lines), encoding="utf-8")
+
+            corpus = Corpus.open(root, allow_test=False)
+            cal_path = Path(tmp) / "axis_calibrator.npz"
+            report = self.pretrain.run_retrieval_evaluation(
+                self.model,
+                corpus,
+                device=torch.device("cpu"),
+                eval_batch_size=8,
+                scaler_max_charts=10,
+                sources=("iidx_dp",),
+                calibrator_out_path=cal_path,
+            )
+            self.assertEqual(report["calibration"], "mean_center")
+            self.assertTrue(cal_path.is_file())
+            cal = AxisCenterCalibrator.load(cal_path)
+            self.assertEqual(cal.one_hand_local.dim, 2 * self.cfg.d_hand)
+            self.assertEqual(cal.two_hand_local.dim, 4 * self.cfg.d_hand)
+            self.assertEqual(cal.two_hand_context.dim, 2 * self.cfg.d_model)
+            self.assertAlmostEqual(
+                report["tier2_val_proxy"]["iidx_dp"]["two_hand"]["combined"]["mirror_mean_cos"],
+                1.0,
+                places=4,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,11 +35,13 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 
+from iidx_dp.calibration import AxisCenterCalibrator
 from iidx_dp.corpus import Corpus
+from iidx_dp.descriptors import DescriptorScaler
 from iidx_dp.eval_retrieval import (
     evaluate_tier1_synthetic,
     evaluate_tier2_val_corpus,
-    fit_explicit_scalers_from_corpus,
+    iter_split_passage_batches,
 )
 from iidx_dp.masking import SpanMaskConfig, sample_span_masks
 from iidx_dp.model import (
@@ -47,6 +49,7 @@ from iidx_dp.model import (
     ModelConfig,
     count_parameters,
     encode_passages_multi_axis,
+    encode_passages_raw_axes,
     model_config_to_dict,
 )
 from iidx_dp.time_grid import CROP_FRAMES, FRAME_MS, sample_random_crop
@@ -321,6 +324,50 @@ def evaluate_val_mae_loss(
     return total_loss / n_seen if n_seen > 0 else None
 
 
+def fit_retrieval_calibrators_from_corpus(
+    model: DPChartEncoder,
+    corpus: Corpus,
+    *,
+    device: torch.device,
+    sources: tuple[str, ...] | None = None,
+    max_charts: int | None = 200,
+    batch_size: int = 64,
+    stride_bars: int = 4,
+) -> tuple[DescriptorScaler, DescriptorScaler, AxisCenterCalibrator]:
+    """Fit explicit z-score scalers and learned mean-centering on `train` passages in one pass."""
+    chunks: dict[str, dict[str, list[np.ndarray]]] = {"one_hand": {}, "two_hand": {}}
+    for _, b_samples in iter_split_passage_batches(
+        corpus,
+        "train",
+        sources=sources,
+        stride_bars=stride_bars,
+        max_charts=max_charts,
+        batch_size=batch_size,
+    ):
+        raw = encode_passages_raw_axes(
+            model,
+            b_samples,
+            device=device,
+            include_explicit=True,
+            stack_both_1h=True,
+        )
+        for mode in ("one_hand", "two_hand"):
+            for axis, arr in raw[mode].items():
+                chunks[mode].setdefault(axis, []).append(arr)
+
+    if not chunks["two_hand"]:
+        raise ValueError("No train passages available to fit retrieval calibrators")
+
+    raw_all = {
+        mode: {axis: np.concatenate(parts, axis=0) for axis, parts in axes.items()}
+        for mode, axes in chunks.items()
+    }
+    scaler_1h = DescriptorScaler.fit(raw_all["one_hand"]["explicit"])
+    scaler_2h = DescriptorScaler.fit(raw_all["two_hand"]["explicit"])
+    calibrator = AxisCenterCalibrator.fit(raw_all)
+    return scaler_1h, scaler_2h, calibrator
+
+
 def run_retrieval_evaluation(
     model: DPChartEncoder,
     corpus: Corpus,
@@ -330,15 +377,20 @@ def run_retrieval_evaluation(
     scaler_max_charts: int = 200,
     val_max_charts: int | None = None,
     sources: tuple[str, ...] = ("iidx_dp",),
+    calibrator_out_path: str | Path | None = None,
 ) -> dict:
     """Run Tier 1 synthetic + Tier 2 val proxy retrieval evaluation (test remains sealed)."""
     scaler_sources = _resolve_scaler_sources(corpus, sources)
-    scaler_1h, scaler_2h = fit_explicit_scalers_from_corpus(
+    scaler_1h, scaler_2h, calibrator = fit_retrieval_calibrators_from_corpus(
+        model,
         corpus,
-        split="train",
+        device=device,
         sources=scaler_sources,
         max_charts=scaler_max_charts,
+        batch_size=eval_batch_size,
     )
+    if calibrator_out_path is not None:
+        calibrator.save(calibrator_out_path)
 
     def encode_fn(samples):
         return encode_passages_multi_axis(
@@ -347,6 +399,7 @@ def run_retrieval_evaluation(
             device=device,
             scaler_1h=scaler_1h,
             scaler_2h=scaler_2h,
+            calibrator=calibrator,
             include_explicit=True,
         )
 
@@ -360,6 +413,7 @@ def run_retrieval_evaluation(
     )
     return {
         "corpus_fingerprint": corpus.fingerprint,
+        "calibration": "mean_center",
         "tier1_synthetic": tier1,
         "tier2_val_proxy": tier2,
     }
@@ -609,6 +663,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             val_max_charts=args.val_max_charts,
             sources=sources,
+            calibrator_out_path=out_dir / "axis_calibrator.npz",
         )
         (out_dir / "val_retrieval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report["tier2_val_proxy"], indent=2), flush=True)
