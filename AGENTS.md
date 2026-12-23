@@ -1,0 +1,73 @@
+# Agent Instructions
+
+This repository (`iidx_dp_ver_new`) is a clean-slate implementation targeting the same goals as `../iidx_dp_production` (beatmania IIDX Double Play chart understanding, search, segmentation, and difficulty estimation), while keeping a **human-understandable code structure and commit history**.
+
+It is **not** required to reuse `iidx_dp_production`'s modeling approach (`v14l`, `cs2b`/`cs2c`, `cs3`, `handsim`, etc.). Treat prior repositories (`../iidx_dp_production`, `../iidx-dp-difficulty`) as reference context for domain facts, data contracts, and lessons learned—not as templates to copy verbatim.
+
+This file takes precedence over `../AGENTS.md` inside this repository.
+
+## Documentation Map
+
+Read the relevant doc before designing, coding, or proposing an experiment:
+
+| Need | File |
+| --- | --- |
+| Project goals, open modeling space, and prior lessons | [docs/GOALS.md](docs/GOALS.md) |
+| IIDX DP rules, coordinates, ratings, and data realities | [docs/DOMAIN.md](docs/DOMAIN.md) |
+| Confirmed decisions and open questions for this repo | [docs/DECISIONS.md](docs/DECISIONS.md) |
+| Experiment log (adopted and rejected hypotheses) | [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) |
+
+## Code Structure & Readability
+
+Optimize for a human reader understanding the code on the first pass:
+
+- **One clear responsibility per module.** Keep modules small and cohesive with shallow call chains. Introduce subpackages or abstractions only when real code needs them—do not create speculative layers or empty scaffolding.
+- **Explicit data contracts.** Make tensor/array shapes, dtypes, coordinate conventions (`raw 1P/2P` vs. `canonical hand`), time units (`ms` vs. `beats`), and missing-value handling explicit at module boundaries.
+- **No accumulated experiment flags on `main`.** Do not add feature flags, legacy compatibility shims, or dead branches to core code. Keep only the chosen path on `main`.
+- **Style:** PEP 8, 4-space indentation, `snake_case` modules/functions, `PascalCase` classes, `UPPER_SNAKE_CASE` constants, type annotations on public APIs, one statement per line.
+- **Comments:** Write code and comments in English. Comment *why* (invariants, non-obvious tradeoffs, domain constraints), not *what* the code already says.
+- **Keep docs concise and in sync** with code changes. When a decision changes, update `docs/DECISIONS.md`.
+
+## Git & Commit History
+
+Commit history is a primary deliverable of this repository:
+
+- **One logical change per commit.** Do not mix formatting, refactors, new features, unrelated docs churn, or experimental code in a single commit.
+- **Readable commit messages:** Short imperative subject (`Add canonical hand coordinate transform`, not `misc fixes` or `update`). Add a concise body explaining *why* and key tradeoffs whenever the motivation is not obvious from the diff.
+- **Branches:**
+  - `main`: always clean, tested, and readable; contains only adopted code.
+  - `feat/<topic>`: new accepted components or infrastructure.
+  - `exp/<hypothesis>`: exploratory models and experiments.
+    - If adopted: rewrite/clean up into readable code on `main`, remove superseded paths, record in `docs/DECISIONS.md` and `docs/EXPERIMENTS.md`.
+    - If rejected: keep experimental code on the `exp/*` branch (or delete after recording) and add only a concise summary line to `docs/EXPERIMENTS.md` on `main`.
+  - `chore/<topic>`: repo maintenance, packaging, docs cleanup.
+- **Do not commit** generated artifacts, downloaded data, weights, corpora, `runs/`, or local agent scratch files. Check `git status` and `git diff` before committing.
+
+## Data, Split & Security Rules
+
+- **Seal the `test` split.** Never read or use `test` charts or ratings for training, hyperparameter tuning, feature selection, calibration, or qualitative diagnostics.
+- **Group splits by song family.** All difficulties/variants of the same song—and matching BMS originals—must stay in the same split.
+- **External datasets are read-only.** Do not write through symlinks or modify shared sibling directories (`../dp_encoder`, `../iidx_data`, `../iidx_dp_production`, `../iidx-dp-difficulty`).
+- **No secrets or cloud identifiers.** Never commit API keys, credentials, job URLs, subscriptions, resource groups, or workspace names. Use placeholders such as `<RESOURCE_GROUP>` and `<WORKSPACE>`.
+- **Ask before external scraping.** Do not fetch or scrape external chart/rating sites without explicit user approval.
+
+## Modeling & Experiment Discipline
+
+- **Distinguish evidence types:** Always separate (1) game rules, (2) modeling/fingering hypotheses, and (3) empirical results. Never mix reconstruction loss, synthetic benchmark scores, rule-based labels, cross-validation MAE, and human judgments into one claim.
+- **Control experiments:** Change one meaningful variable at a time. Record the change, hypothesis, random seeds, dataset fingerprint, and split used in `docs/EXPERIMENTS.md`.
+- **Multi-seed verification:** Do not treat a single-seed delta as an improvement. Verify training changes with at least 3 seeds and a matched-step baseline before adopting.
+- **Human evaluation honesty:** When a single evaluator judges patterns, scope conclusions to that player's feel rather than universal difficulty/similarity.
+- **Preserve core domain information before picking a model:** Keep lane geometry, absolute time (ms) alongside beat coordinates, full hold state (start/active/release + note type), and two-hand alignment accessible so downstream models are not blinded by representation shortcuts.
+- **Check prior lessons first:** Before starting a modeling track, skim `docs/GOALS.md` to avoid repeating already-identified blind spots (e.g., BMS skew, scratch blind spots, zero-sum single-vector similarity, peak dilution in long segments).
+
+## Testing & Verification
+
+- Use Python's `unittest` (or update this section if the user chooses `pytest`).
+- Core tests must run offline in seconds using **synthetic charts**, with no dependency on external corpora or GPUs.
+- Cover edge cases whenever behavior changes: holds spanning crop boundaries, simultaneous release + start, BPM changes, empty/short charts, and 1P/2P coordinate conventions.
+- For any masking, target-hiding, or invariance-claiming code, explicitly assert invariance (e.g., changing the masked target does not change the model input).
+
+## Compute
+
+- Reserve local execution for unit tests, data checks, visualization, and brief smoke checks.
+- Run heavy training, sweeps, and full-corpus inference on remote GPU compute (e.g., Azure ML with placeholder identifiers) unless the user specifies otherwise.
