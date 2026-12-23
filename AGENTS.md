@@ -71,3 +71,23 @@ Commit history is a primary deliverable of this repository:
 
 - Reserve local execution for unit tests, data checks, visualization, and brief smoke checks.
 - Run heavy training, sweeps, and full-corpus inference on remote GPU compute (e.g., Azure ML with placeholder identifiers) unless the user specifies otherwise.
+
+## Worker Delegation (`dsh` / `deepseek-flash`)
+
+When it saves context or speeds up bounded work, delegate self-contained subtasks to **DeepSeek Harness (`dsh --profile headless`)** running `deepseek-flash` via the zero-MCP plugin wrapper (`$HOME/.gemini/config/plugins/deepseek-worker/scripts/dsh-worker.sh`; see the `deepseek-worker` skill for full options):
+
+```bash
+bash "$HOME/.gemini/config/plugins/deepseek-worker/scripts/dsh-worker.sh" \
+  --cwd /abs/path/to/repo \
+  --stderr-log /tmp/dsh-task.stderr.log \
+  --permission-mode read-only \
+  --approval-policy never \
+  "<goal, scope/constraints, verify command, concise summary format>"
+```
+
+- **Good fits:** Read-only codebase exploration/review, isolated bug hunts, synthetic unit tests, and narrowly scoped edits (`--permission-mode workspace-write`). Parallelize independent subtasks on disjoint files or separate git worktrees (passing `--add-dir <common-.git>` if Git metadata is needed).
+- **Do not delegate:** Architecture or modeling decisions, `test`-split data handling, remote GPU jobs, trivial 1–2 tool lookups, or recursive calls when already running inside a `dsh` worker.
+- **Keep context lean:** Always pass `--stderr-log` to redirect diagnostics and reasoning tokens out of context; inspect the log tail only if the worker exits non-zero. Ask the worker for a concise final summary.
+- **Verify every write:** After a `workspace-write` worker finishes, inspect `git status` and `git diff --stat` and run/verify the key tests directly before accepting the result.
+- **Secrets & rules apply:** Never embed API keys or secrets in prompts or logs (the wrapper loads `DEEPSEEK_API_KEY` automatically). All rules in this file—including the sealed `test` split and clean commit/branch rules—apply to workers.
+
