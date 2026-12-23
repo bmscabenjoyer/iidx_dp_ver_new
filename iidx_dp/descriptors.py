@@ -288,14 +288,21 @@ def cross_hand_descriptor(sample: TimeGridSample) -> np.ndarray:
     return out
 
 
-def two_hand_descriptor(sample: TimeGridSample) -> np.ndarray:
-    """Compute a 69-dim mirror-invariant two-hand passage descriptor."""
+def hand_and_two_hand_descriptors(sample: TimeGridSample) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute `(d_1p, d_2p, d_2h)` in a single pass without redundant hand work."""
     d1 = hand_descriptor(sample, 0)
     d2 = hand_descriptor(sample, 1)
     mean_h = 0.5 * (d1 + d2)
     diff_h = np.abs(d1 - d2)
     cross = cross_hand_descriptor(sample)
-    return np.concatenate([mean_h, diff_h, cross]).astype(np.float32)
+    d2h = np.concatenate([mean_h, diff_h, cross]).astype(np.float32)
+    return d1, d2, d2h
+
+
+def two_hand_descriptor(sample: TimeGridSample) -> np.ndarray:
+    """Compute a 69-dim mirror-invariant two-hand passage descriptor."""
+    _, _, d2h = hand_and_two_hand_descriptors(sample)
+    return d2h
 
 
 @dataclass(frozen=True)

@@ -32,9 +32,8 @@ from iidx_dp.corpus import (
 )
 from iidx_dp.descriptors import (
     DescriptorScaler,
-    hand_descriptor,
+    hand_and_two_hand_descriptors,
     l2_normalize,
-    two_hand_descriptor,
 )
 from iidx_dp.time_grid import (
     FRAME_MS,
@@ -473,23 +472,24 @@ def evaluate_tier1_synthetic(
     return results
 
 
-def extract_split_passages(
+def iter_split_passage_batches(
     corpus: Corpus,
     split: str,
     *,
     sources: tuple[str, ...] | None = None,
     bars: int = PASSAGE_BARS,
-    stride_bars: int = 2,
+    stride_bars: int = 4,
     min_events: int = 8,
     max_charts: int | None = None,
-) -> tuple[list[PassageSpec], list[TimeGridSample]]:
-    """Extract and rasterize bar-aligned passages from a non-test split."""
+    batch_size: int = 64,
+):
+    """Yield `(batch_specs, batch_samples)` lazily so full-split eval stays low-memory."""
     if split == "test":
-        raise PermissionError("extract_split_passages never runs on the sealed test split")
+        raise PermissionError("iter_split_passage_batches never runs on the sealed test split")
     table = corpus.table(split)
     indices = corpus.chart_indices(split)
-    specs: list[PassageSpec] = []
-    samples: list[TimeGridSample] = []
+    buf_specs: list[PassageSpec] = []
+    buf_samples: list[TimeGridSample] = []
 
     kept = 0
     for row_pos, chart_idx in enumerate(indices.tolist()):
@@ -508,19 +508,83 @@ def extract_split_passages(
             min_events=min_events,
         )
         for p in p_specs:
-            specs.append(p)
-            samples.append(rasterize_window(ev, p.start_ms, p.end_ms, frame_ms=FRAME_MS))
+            buf_specs.append(p)
+            buf_samples.append(rasterize_window(ev, p.start_ms, p.end_ms, frame_ms=FRAME_MS))
+            if len(buf_specs) >= batch_size:
+                yield buf_specs, buf_samples
+                buf_specs, buf_samples = [], []
         kept += 1
 
+    if buf_specs:
+        yield buf_specs, buf_samples
+
+
+def extract_split_passages(
+    corpus: Corpus,
+    split: str,
+    *,
+    sources: tuple[str, ...] | None = None,
+    bars: int = PASSAGE_BARS,
+    stride_bars: int = 4,
+    min_events: int = 8,
+    max_charts: int | None = None,
+) -> tuple[list[PassageSpec], list[TimeGridSample]]:
+    """Extract and rasterize bar-aligned passages from a non-test split."""
+    specs: list[PassageSpec] = []
+    samples: list[TimeGridSample] = []
+    for b_specs, b_samples in iter_split_passage_batches(
+        corpus,
+        split,
+        sources=sources,
+        bars=bars,
+        stride_bars=stride_bars,
+        min_events=min_events,
+        max_charts=max_charts,
+        batch_size=128,
+    ):
+        specs.extend(b_specs)
+        samples.extend(b_samples)
     return specs, samples
 
 
 def fit_explicit_scalers(
     samples: list[TimeGridSample],
 ) -> tuple[DescriptorScaler, DescriptorScaler]:
-    """Fit 1H and 2H DescriptorScalers on a list of TimeGridSamples (typically `train`)."""
-    h1_vecs = [hand_descriptor(s, 0) for s in samples] + [hand_descriptor(s, 1) for s in samples]
-    h2_vecs = [two_hand_descriptor(s) for s in samples]
+    """Fit 1H and 2H DescriptorScalers on a list of TimeGridSamples."""
+    h1_vecs: list[np.ndarray] = []
+    h2_vecs: list[np.ndarray] = []
+    for s in samples:
+        d1, d2, d2h = hand_and_two_hand_descriptors(s)
+        h1_vecs.append(d1)
+        h1_vecs.append(d2)
+        h2_vecs.append(d2h)
+    return DescriptorScaler.fit(np.stack(h1_vecs, axis=0)), DescriptorScaler.fit(np.stack(h2_vecs, axis=0))
+
+
+def fit_explicit_scalers_from_corpus(
+    corpus: Corpus,
+    *,
+    split: str = "train",
+    sources: tuple[str, ...] | None = ("iidx_dp",),
+    stride_bars: int = 4,
+    max_charts: int | None = None,
+) -> tuple[DescriptorScaler, DescriptorScaler]:
+    """Fit 1H and 2H DescriptorScalers by streaming passages without retaining grids."""
+    h1_vecs: list[np.ndarray] = []
+    h2_vecs: list[np.ndarray] = []
+    for _, b_samples in iter_split_passage_batches(
+        corpus,
+        split,
+        sources=sources,
+        stride_bars=stride_bars,
+        max_charts=max_charts,
+        batch_size=64,
+    ):
+        for s in b_samples:
+            d1, d2, d2h = hand_and_two_hand_descriptors(s)
+            h1_vecs.append(d1)
+            h1_vecs.append(d2)
+            h2_vecs.append(d2h)
     return DescriptorScaler.fit(np.stack(h1_vecs, axis=0)), DescriptorScaler.fit(np.stack(h2_vecs, axis=0))
 
 
@@ -530,8 +594,14 @@ def encode_explicit_axes(
     scaler_2h: DescriptorScaler | None = None,
 ) -> dict[str, dict[str, np.ndarray]]:
     """Encode samples using only Axis 3 (explicit descriptors) for B0 baseline evaluation."""
-    raw_1h = np.stack([hand_descriptor(s, 0) for s in samples], axis=0)
-    raw_2h = np.stack([two_hand_descriptor(s) for s in samples], axis=0)
+    h1_list: list[np.ndarray] = []
+    h2_list: list[np.ndarray] = []
+    for s in samples:
+        d1, _, d2h = hand_and_two_hand_descriptors(s)
+        h1_list.append(d1)
+        h2_list.append(d2h)
+    raw_1h = np.stack(h1_list, axis=0)
+    raw_2h = np.stack(h2_list, axis=0)
     e1 = scaler_1h.transform(raw_1h) if scaler_1h is not None else l2_normalize(raw_1h)
     e2 = scaler_2h.transform(raw_2h) if scaler_2h is not None else l2_normalize(raw_2h)
     return {
@@ -542,46 +612,62 @@ def encode_explicit_axes(
 
 def _tempo_controlled_same_chart_metrics(
     specs: list[PassageSpec],
-    samples: list[TimeGridSample],
-    sim_matrix: np.ndarray,
+    mean_log_bpm: np.ndarray,
+    axes: dict[str, np.ndarray],
+    weights: dict[str, float],
     *,
     bpm_log_tol: float = 0.10,
     min_beat_gap: float = 16.0,
+    chunk_size: int = 256,
 ) -> dict[str, float | int]:
-    """Measure retrieval of non-overlapping same-chart passages among +-10% BPM decoys."""
+    """Measure retrieval of non-overlapping same-chart passages among +-10% BPM decoys.
+
+    Computes exact first-positive rank in O(N) per query using chunked float32 matmuls,
+    avoiding O(N^2) RAM and sorting overhead.
+    """
     n = len(specs)
     if n < 2:
         return {"n_queries": 0, "recall@1": 0.0, "recall@5": 0.0, "mrr": 0.0}
 
     chart_ids = np.array([p.chart_id for p in specs])
     start_beats = np.array([p.start_beat for p in specs], dtype=np.float64)
-    mean_log_bpm = np.array([float(s.rhythm[:, 0].mean()) for s in samples], dtype=np.float64)
+    norm_axes = {a: l2_normalize(axes[a]) for a in weights if weights[a] > 0 and a in axes}
+    total_w = sum(float(weights[a]) for a in norm_axes)
+    if not norm_axes or total_w <= 0.0:
+        raise ValueError("No valid axes for retrieval metrics")
 
     r1_hits = 0
     r5_hits = 0
     rr_sum = 0.0
     n_queries = 0
 
-    for i in range(n):
-        tempo_ok = np.abs(mean_log_bpm - mean_log_bpm[i]) <= bpm_log_tol
-        same_chart = chart_ids == chart_ids[i]
-        non_overlap = np.abs(start_beats - start_beats[i]) >= min_beat_gap
-        pos_mask = tempo_ok & same_chart & non_overlap
-        neg_mask = tempo_ok & (~same_chart)
-        if not pos_mask.any() or not neg_mask.any():
-            continue
+    for lo in range(0, n, chunk_size):
+        hi = min(n, lo + chunk_size)
+        sim_block: np.ndarray | None = None
+        for a, mat in norm_axes.items():
+            part = (mat[lo:hi] @ mat.T) * (float(weights[a]) / total_w)
+            sim_block = part if sim_block is None else (sim_block + part)
+        assert sim_block is not None
 
-        cand_mask = pos_mask | neg_mask
-        cand_idx = np.flatnonzero(cand_mask)
-        cand_sims = sim_matrix[i, cand_idx]
-        order = np.argsort(-cand_sims, kind="mergesort")
-        ranked_pos = pos_mask[cand_idx[order]]
+        for offset in range(hi - lo):
+            i = lo + offset
+            tempo_ok = np.abs(mean_log_bpm - mean_log_bpm[i]) <= bpm_log_tol
+            same_chart = chart_ids == chart_ids[i]
+            non_overlap = np.abs(start_beats - start_beats[i]) >= min_beat_gap
+            pos_mask = tempo_ok & same_chart & non_overlap
+            neg_mask = tempo_ok & (~same_chart)
+            if not pos_mask.any() or not neg_mask.any():
+                continue
 
-        first_pos = int(np.flatnonzero(ranked_pos)[0]) + 1  # 1-indexed rank
-        r1_hits += int(first_pos == 1)
-        r5_hits += int(first_pos <= 5)
-        rr_sum += 1.0 / first_pos
-        n_queries += 1
+            row_sims = sim_block[offset]
+            best_pos = float(row_sims[pos_mask].max())
+            # Exact 1-indexed rank of best positive (conservative tie handling: >= counts ahead).
+            n_neg_ahead = int((row_sims[neg_mask] >= best_pos).sum())
+            first_pos = 1 + n_neg_ahead
+            r1_hits += int(first_pos == 1)
+            r5_hits += int(first_pos <= 5)
+            rr_sum += 1.0 / first_pos
+            n_queries += 1
 
     if n_queries == 0:
         return {"n_queries": 0, "recall@1": 0.0, "recall@5": 0.0, "mrr": 0.0}
@@ -593,32 +679,25 @@ def _tempo_controlled_same_chart_metrics(
     }
 
 
-def evaluate_tier2_val_proxy(
+def _evaluate_tier2_from_encoded(
     specs: list[PassageSpec],
-    samples: list[TimeGridSample],
-    encode_samples_fn: Callable[[list[TimeGridSample]], dict[str, dict[str, np.ndarray]]],
+    mean_log_bpm: np.ndarray,
+    encoded_all: dict[str, dict[str, np.ndarray]],
+    mirror_encoded_by_source: dict[str, dict[str, dict[str, np.ndarray]]],
     *,
     weights: dict[str, float] | None = None,
-    mirror_subset: int = 256,
 ) -> dict[str, dict]:
-    """Evaluate Tier 2 proxy retrieval metrics on `val` passages, split strictly by source."""
     w = weights or DEFAULT_AXIS_WEIGHTS
     by_source: dict[str, list[int]] = {}
     for i, p in enumerate(specs):
         by_source.setdefault(p.source, []).append(i)
 
-    encoded_all = encode_samples_fn(samples)
     out: dict[str, dict] = {}
-
     for source, idx_list in sorted(by_source.items()):
         sub_specs = [specs[i] for i in idx_list]
-        sub_samples = [samples[i] for i in idx_list]
+        sub_bpm = mean_log_bpm[idx_list]
         src_report: dict[str, dict] = {"n_passages": len(sub_specs)}
-
-        # Compute mirrored queries for a deterministic subset to check 2H mirror consistency.
-        m_count = min(len(sub_samples), mirror_subset)
-        m_samples = [mirror_sample(sub_samples[j]) for j in range(m_count)]
-        m_encoded = encode_samples_fn(m_samples) if m_count > 0 else {"two_hand": {}}
+        m_encoded = mirror_encoded_by_source.get(source, {"two_hand": {}})
 
         for mode in ("one_hand", "two_hand"):
             axes_all = encoded_all.get(mode, {})
@@ -633,19 +712,106 @@ def evaluate_tier2_val_proxy(
 
             mode_report: dict[str, dict] = {}
             for label, cfg_w in eval_configs:
-                sim = weighted_cosine_matrix(sub_axes, sub_axes, cfg_w)
-                metrics = _tempo_controlled_same_chart_metrics(sub_specs, sub_samples, sim)
-                if mode == "two_hand" and m_count > 0:
+                metrics = _tempo_controlled_same_chart_metrics(sub_specs, sub_bpm, sub_axes, cfg_w)
+                if mode == "two_hand":
                     m_axes = m_encoded.get("two_hand", {})
-                    if all(a in m_axes for a in cfg_w):
-                        m_sim = weighted_cosine_matrix(m_axes, sub_axes, cfg_w)
-                        diag = np.diag(m_sim[:, :m_count])
-                        top1 = (np.argmax(m_sim, axis=1) == np.arange(m_count)).mean()
-                        metrics["mirror_recall@1"] = round(float(top1), 4)
-                        metrics["mirror_mean_cos"] = round(float(diag.mean()), 4)
+                    if m_axes and all(a in m_axes for a in cfg_w):
+                        m_count = len(next(iter(m_axes.values())))
+                        if m_count > 0:
+                            m_sim = weighted_cosine_matrix(m_axes, sub_axes, cfg_w)
+                            diag = np.diag(m_sim[:, :m_count])
+                            top1 = (np.argmax(m_sim, axis=1) == np.arange(m_count)).mean()
+                            metrics["mirror_recall@1"] = round(float(top1), 4)
+                            metrics["mirror_mean_cos"] = round(float(diag.mean()), 4)
                 mode_report[label] = metrics
             src_report[mode] = mode_report
 
         out[source] = src_report
-
     return out
+
+
+def evaluate_tier2_val_proxy(
+    specs: list[PassageSpec],
+    samples: list[TimeGridSample],
+    encode_samples_fn: Callable[[list[TimeGridSample]], dict[str, dict[str, np.ndarray]]],
+    *,
+    weights: dict[str, float] | None = None,
+    mirror_subset: int = 256,
+) -> dict[str, dict]:
+    """Evaluate Tier 2 proxy retrieval metrics on pre-rasterized `val` passages."""
+    encoded_all = encode_samples_fn(samples)
+    mean_log_bpm = np.array([float(s.rhythm[:, 0].mean()) for s in samples], dtype=np.float64)
+
+    by_source: dict[str, list[int]] = {}
+    for i, p in enumerate(specs):
+        by_source.setdefault(p.source, []).append(i)
+    mirror_by_source: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    for source, idx_list in by_source.items():
+        m_count = min(len(idx_list), mirror_subset)
+        if m_count > 0:
+            m_samples = [mirror_sample(samples[idx_list[j]]) for j in range(m_count)]
+            mirror_by_source[source] = encode_samples_fn(m_samples)
+
+    return _evaluate_tier2_from_encoded(specs, mean_log_bpm, encoded_all, mirror_by_source, weights=weights)
+
+
+def evaluate_tier2_val_corpus(
+    corpus: Corpus,
+    encode_batch_fn: Callable[[list[TimeGridSample]], dict[str, dict[str, np.ndarray]]],
+    *,
+    weights: dict[str, float] | None = None,
+    stride_bars: int = 4,
+    batch_size: int = 64,
+    mirror_subset: int = 256,
+    max_charts: int | None = None,
+) -> dict[str, dict]:
+    """Stream `val` passages in small batches and run Tier 2 proxy evaluation."""
+    specs: list[PassageSpec] = []
+    bpms: list[float] = []
+    accum: dict[str, dict[str, list[np.ndarray]]] = {"one_hand": {}, "two_hand": {}}
+    mirror_buf: dict[str, list[TimeGridSample]] = {}
+
+    for b_specs, b_samples in iter_split_passage_batches(
+        corpus,
+        "val",
+        stride_bars=stride_bars,
+        batch_size=batch_size,
+        max_charts=max_charts,
+    ):
+        enc = encode_batch_fn(b_samples)
+        for mode in ("one_hand", "two_hand"):
+            for axis, arr in enc.get(mode, {}).items():
+                accum[mode].setdefault(axis, []).append(arr)
+        for p, s in zip(b_specs, b_samples):
+            specs.append(p)
+            bpms.append(float(s.rhythm[:, 0].mean()))
+            mb = mirror_buf.setdefault(p.source, [])
+            if len(mb) < mirror_subset:
+                mb.append(mirror_sample(s))
+
+    encoded_all: dict[str, dict[str, np.ndarray]] = {
+        mode: {axis: np.concatenate(parts, axis=0) for axis, parts in axes.items()}
+        for mode, axes in accum.items()
+    }
+    mirror_by_source: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    for source, m_samples in mirror_buf.items():
+        if not m_samples:
+            continue
+        m_accum: dict[str, dict[str, list[np.ndarray]]] = {"one_hand": {}, "two_hand": {}}
+        for lo in range(0, len(m_samples), batch_size):
+            enc_m = encode_batch_fn(m_samples[lo : lo + batch_size])
+            for mode in ("one_hand", "two_hand"):
+                for axis, arr in enc_m.get(mode, {}).items():
+                    m_accum[mode].setdefault(axis, []).append(arr)
+        mirror_by_source[source] = {
+            mode: {axis: np.concatenate(parts, axis=0) for axis, parts in axes.items()}
+            for mode, axes in m_accum.items()
+        }
+
+    return _evaluate_tier2_from_encoded(
+        specs,
+        np.asarray(bpms, dtype=np.float64),
+        encoded_all,
+        mirror_by_source,
+        weights=weights,
+    )
