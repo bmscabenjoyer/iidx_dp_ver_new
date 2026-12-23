@@ -13,5 +13,10 @@ dependencies = [
     "pyarrow>=14.0",
 ]
 
+[project.optional-dependencies]
+train = [
+    "torch>=2.3",
+]
+
 [tool.setuptools.packages.find]
 include = ["iidx_dp*"]
