@@ -72,3 +72,28 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
 - **Key Takeaways:**
   - Unweighted `BMS δ` mixing diluted IIDX-specific hold (`HCN`/`CN`), scratch-landing, and two-hand spread representations (matching the prior BMS-skew lesson in [GOALS.md](GOALS.md)) and tripled cross-seed variance on `iidx_dp` `val` without improving `bms_delta` `val` retrieval over Run 1's zero-shot transfer.
 - **Decision:** **Rejected** unweighted `+BMS δ` pretraining. Keep `--sources iidx_dp` (Run 1) as the default pretraining source mix.
+
+### Run 3: Train-Fitted Multi-Axis Embedding Calibration (`raw` vs. `center` / `zscore` / `abtt` / `whitening` + Score Scaling)
+
+- **ID / Branch:** `exp/axis-calibration` (offline evaluation on adopted Run 1 `latest.pt` checkpoints)
+- **Date:** `2026-12-24`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), calibration fitted strictly on `train` (`iidx_dp`, `200` charts = `3,992` passages), evaluated on Tier 1 synthetic probes and Tier 2 `val` (`7,722` `iidx_dp` + `1,362` `bms_delta` passages; `test` sealed)
+- **Change & Hypothesis:** Apply `train`-fitted post-processing (`center`, `zscore`, All-but-the-Top `abtt`, regularized ZCA `whitening`, with/without inverse-std cosine weight scaling) to raw pre-L2 `local_cnn` and `context_tr` passage embeddings. Hypothesis: removing MAE cone anisotropy restores learned-axis cosine dynamic range so `combined` (`local_cnn + context_tr + explicit`) beats individual axes instead of being drowned out by `explicit`.
+- **Baseline:** `raw` (exact Run 1 baseline: L2-normalized learned axes + z-scored `explicit`) on matched checkpoints
+- **Seeds:** `42, 43, 44`
+- **Results (strictly separated by evidence type):**
+  - *Geometry diagnostics (`train` off-diagonal pairwise cosine mean, seed 42):* `raw` `1H local_cnn` `0.9625`, `2H local_cnn` `0.9601`, `2H context_tr` `0.9432` → `center` `0.0633`, `0.0599`, `0.0798`.
+  - *Tier 1 synthetic probes (tempo-controlled):*
+    - `center`: `1H local_cnn` `0.7778 ± 0.0907 →` **`0.8148 ± 0.0524`** (margin `+0.0395 → +0.1104` on seed 42), `1H combined` `0.9630 ± 0.0524`, `2H local_cnn` `1.0000 ± 0.0000`, `2H combined` `0.8000 ± 0.0000`.
+    - `abtt_k1` / `whiten_s0.1`: regressed Tier 1 (`1H combined` `0.9259`, `2H combined` `0.7333`) by removing/squashing the top tempo-carrying PC (`1h_tempo_8pct_vs_37pct` and `2h_tempo_8pct_vs_37pct` failed).
+  - *Tier 2 real `val` proxy retrieval (`iidx_dp`, `7,686` queries):*
+    - `raw`: 1H `combined` `MRR 0.3264 ± 0.0066`; 2H `combined` `R@1 0.3659 ± 0.0120`, `R@5 0.5988 ± 0.0139`, `MRR 0.4757 ± 0.0126`.
+    - **`center`**: 1H `local_cnn` `MRR 0.4651 ± 0.0044`, 1H `combined` **`MRR 0.5207 ± 0.0131`** (`+0.1943`); 2H `local_cnn` `MRR 0.5150 ± 0.0050`, 2H `context_tr` `MRR 0.5252 ± 0.0027`, 2H `combined` **`R@1 0.5459 ± 0.0155`, `R@5 0.8243 ± 0.0138`, `MRR 0.6684 ± 0.0144`** (`+0.1927` over `raw` combined; `+0.1432` above `context_tr` alone); `mirror_mean_cos = 1.0000 ± 0.0000`.
+    - `zscore`: regressed 2H `local_cnn` (`0.5141 → 0.4819`) by amplifying low-variance `|p1 - p2|` channels; 2H `combined` `MRR 0.6624 ± 0.0078`.
+    - `whiten_s0.1`: improved single axes slightly (`1H local_cnn 0.4717`, `2H context_tr 0.5289`) and 1H `combined` (`0.5697`), but dropped 2H `combined` (`R@1 0.5034`, `MRR 0.6444`) and broke Tier 1 tempo probes.
+    - `+scale` (inverse-std reweighting): flat on 2H (`center+scale` `0.6679` vs. `center` `0.6684`) and hurt 1H (`0.4802` vs. `0.5207`) by upweighting weaker `explicit`.
+  - *Tier 2 real `val` proxy retrieval (`bms_delta`, `1,316` queries, zero-shot OOD):*
+    - 2H `combined`: `raw` `R@1 0.5985 / MRR 0.6887` → **`center` `R@1 0.7794 ± 0.0075 / MRR 0.8466 ± 0.0057`** (`+0.1579` MRR).
+- **Key Takeaways:**
+  - Simple `train`-fitted mean-centering (`center`, zero hyperparameters) removes MAE cone anisotropy without distorting tempo-carrying principal components or amplifying dead CNN channels, unlocking strong multi-axis synergy across both `iidx_dp` and OOD `bms_delta`.
+- **Decision:** **Adopted** `train`-fitted mean-centering (`AxisCenterCalibrator`) onto `main` as the default calibration for learned retrieval axes; kept the full 14-variant ablation script archived on `exp/axis-calibration`.

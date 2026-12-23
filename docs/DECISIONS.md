@@ -17,6 +17,7 @@ Record confirmed decisions here so future sessions do not re-litigate settled ch
 | 2026-12-23 | Validate retrieval first using multi-axis factorized similarity (`local_cnn`, `context_tr`, `explicit`) across 3 separated tiers: synthetic probes, tempo-controlled `val` proxy probes (split by source), and blind A/B SVG judging. | Avoids zero-sum single-vector collapse, enforces tempo-controlled baselines, and keeps evidence types strictly separated while `test` remains sealed. |
 | 2026-12-23 | Adopt the shared-stem canonical 1D CNN + 4-layer side-aware RoPE Transformer (`DPChartEncoder`, `2.34M` params) pretrained with Stage 1 mixed joint/single-hand Masked Span Reconstruction (`iidx_dp` baseline) onto `main`. | Verified across 3 seeds (`42, 43, 44`) on `val` (`iidx_dp` 2H `context_tr` `R@1 0.3777 ± 0.0039` / `MRR 0.5221 ± 0.0045` vs. `B1` `0.3316 / 0.4771` and `B0` `0.3123 / 0.4155`, exact mirror invariance `1.0000`). See [EXPERIMENTS.md](EXPERIMENTS.md) for anisotropy and OOD `bms_delta` follow-ups. |
 | 2026-12-24 | Keep `--sources iidx_dp` (`DP10–12`) as the default Stage 1 pretraining source mix; reject unweighted `+BMS δ` mixing. | Matched 3-seed Run 2 ablation (`iidx_dp + bms_delta`, `23.7%` BMS) regressed every learned axis on Tier 1 synthetic hold/scratch/spread probes, tripled `iidx_dp` `val` cross-seed std (`±0.004 → ±0.015`), and gave zero retrieval gain on `bms_delta` `val` over Run 1's zero-shot transfer. Keep `bms_delta` in the corpus for OOD evaluation and future source-conditioned/reweighted tests only. |
+| 2026-12-24 | Adopt `train`-fitted mean-centering (`AxisCenterCalibrator`, saved as `axis_calibrator.npz`) for learned retrieval axes (`local_cnn`, `context_tr`) alongside z-scored `explicit` descriptors. | 3-seed Run 3 ablation (`exp/axis-calibration`) showed simple mean-centering eliminates MAE cone anisotropy (`cos ~0.95 → ~0.06`), preserves tempo-carrying variance (which `abtt`/`whitening` damaged on Tier 1) and exact `1.0000` mirror invariance, and lifts `val` `combined` MRR from `0.3264 → 0.5207` (1H), `0.4757 → 0.6684` (2H `iidx_dp`), and `0.6887 → 0.8466` (2H `bms_delta`). |
 
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)
 
@@ -31,7 +32,7 @@ These preferences were stated by the user during `iidx_dp_production` work. They
 
 ## Open Questions
 
-- Multi-axis calibration (mean-centering/whitening learned MAE axes vs. Stage 2 contrastive alignment) and Tier 3 blind A/B human play-feel validation.
+- Tier 3 blind A/B human play-feel validation (`mean-centered Stage 1 MAE combined` vs. `B0` explicit) and whether Stage 2 contrastive alignment is needed afterwards.
 - Downstream difficulty and segmentation heads on top of the adopted backbone (and whether source-conditioned/downweighted BMS helps difficulty later).
 - Documentation language preference if Korean docs are preferred later.
 - License and GitHub visibility / remote repository.
