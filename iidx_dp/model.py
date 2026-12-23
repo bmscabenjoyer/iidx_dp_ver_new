@@ -27,8 +27,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from iidx_dp.descriptors import DescriptorScaler, l2_normalize
-from iidx_dp.eval_retrieval import encode_explicit_axes
+from iidx_dp.calibration import AxisCenterCalibrator
+from iidx_dp.descriptors import DescriptorScaler, hand_and_two_hand_descriptors, l2_normalize
 from iidx_dp.time_grid import (
     HAND_FLAT_CHANNELS,
     LANE_CHANNELS,
@@ -469,19 +469,20 @@ def _masked_mean_max_pool(seq: torch.Tensor, mask: torch.Tensor) -> torch.Tensor
 
 
 @torch.no_grad()
-def encode_passages_multi_axis(
+def encode_passages_raw_axes(
     model: DPChartEncoder,
     samples: list[TimeGridSample],
     *,
     device: torch.device | str = "cpu",
-    scaler_1h: DescriptorScaler | None = None,
-    scaler_2h: DescriptorScaler | None = None,
     include_explicit: bool = True,
+    stack_both_1h: bool = False,
 ) -> dict[str, dict[str, np.ndarray]]:
-    """Extract L2-normalized multi-axis embeddings (`local_cnn`, `context_tr`, `explicit`).
+    """Extract pre-L2-normalized multi-axis embeddings (`local_cnn`, `context_tr`, `explicit`).
 
     Two-hand `local_cnn` and `context_tr` are strictly 1P<->2P swap-symmetric,
     while the internal Transformer preserves side embeddings for future difficulty heads.
+    When `stack_both_1h=True`, both canonical 1P and 2P hand vectors are stacked into
+    `one_hand` (shape `(2*B, D)`) for `train`-set calibration fitting.
     """
     was_training = model.training
     model.eval()
@@ -499,17 +500,21 @@ def encode_passages_multi_axis(
         p_1p = _masked_mean_max_pool(seq_ab["h_1p"], tmask)  # (B, 2*d_hand)
         p_2p = _masked_mean_max_pool(seq_ab["h_2p"], tmask)
 
-        # One-hand canonical readout (strictly from side 0 stem).
-        one_hand_local = l2_normalize(p_1p.cpu().numpy())
+        if stack_both_1h:
+            one_hand_local = torch.cat([p_1p, p_2p], dim=0).cpu().numpy().astype(np.float32)
+        else:
+            # One-hand canonical readout (strictly from side 0 stem, independent of 2P).
+            one_hand_local = p_1p.cpu().numpy().astype(np.float32)
 
         # Two-hand swap-symmetrized local readout: [mean(p1,p2), |p1-p2|].
-        two_hand_local_t = torch.cat([0.5 * (p_1p + p_2p), (p_1p - p_2p).abs()], dim=-1)
-        two_hand_local = l2_normalize(two_hand_local_t.cpu().numpy())
+        two_hand_local = torch.cat(
+            [0.5 * (p_1p + p_2p), (p_1p - p_2p).abs()], dim=-1
+        ).cpu().numpy().astype(np.float32)
 
         # Two-hand swap-symmetrized contextual Transformer readout.
         c_ab = F.normalize(_masked_mean_max_pool(seq_ab["h_dp"], tmask), dim=-1)
         c_ba = F.normalize(_masked_mean_max_pool(seq_ba["h_dp"], tmask), dim=-1)
-        two_hand_ctx = l2_normalize((c_ab + c_ba).cpu().numpy())
+        two_hand_ctx = (0.5 * (c_ab + c_ba)).cpu().numpy().astype(np.float32)
 
         out: dict[str, dict[str, np.ndarray]] = {
             "one_hand": {"local_cnn": one_hand_local},
@@ -519,13 +524,71 @@ def encode_passages_multi_axis(
             },
         }
         if include_explicit:
-            exp = encode_explicit_axes(samples, scaler_1h=scaler_1h, scaler_2h=scaler_2h)
-            out["one_hand"]["explicit"] = exp["one_hand"]["explicit"]
-            out["two_hand"]["explicit"] = exp["two_hand"]["explicit"]
+            h1_list: list[np.ndarray] = []
+            h2_list: list[np.ndarray] = []
+            for s in samples:
+                d1, d2, d2h = hand_and_two_hand_descriptors(s)
+                h1_list.append(d1)
+                if stack_both_1h:
+                    h1_list.append(d2)
+                h2_list.append(d2h)
+            out["one_hand"]["explicit"] = np.stack(h1_list, axis=0).astype(np.float32)
+            out["two_hand"]["explicit"] = np.stack(h2_list, axis=0).astype(np.float32)
         return out
     finally:
         if was_training:
             model.train()
+
+
+@torch.no_grad()
+def encode_passages_multi_axis(
+    model: DPChartEncoder,
+    samples: list[TimeGridSample],
+    *,
+    device: torch.device | str = "cpu",
+    scaler_1h: DescriptorScaler | None = None,
+    scaler_2h: DescriptorScaler | None = None,
+    calibrator: AxisCenterCalibrator | None = None,
+    include_explicit: bool = True,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Extract L2-normalized multi-axis embeddings (`local_cnn`, `context_tr`, `explicit`).
+
+    When `calibrator` is provided, learned axes are mean-centered with `train`-fitted
+    vectors before L2 normalization, preserving exact 1P<->2P swap symmetry.
+    """
+    raw = encode_passages_raw_axes(
+        model,
+        samples,
+        device=device,
+        include_explicit=include_explicit,
+        stack_both_1h=False,
+    )
+    if calibrator is not None:
+        h1_local = calibrator.one_hand_local.transform(raw["one_hand"]["local_cnn"])
+        h2_local = calibrator.two_hand_local.transform(raw["two_hand"]["local_cnn"])
+        h2_ctx = calibrator.two_hand_context.transform(raw["two_hand"]["context_tr"])
+    else:
+        h1_local = l2_normalize(raw["one_hand"]["local_cnn"])
+        h2_local = l2_normalize(raw["two_hand"]["local_cnn"])
+        h2_ctx = l2_normalize(raw["two_hand"]["context_tr"])
+
+    out: dict[str, dict[str, np.ndarray]] = {
+        "one_hand": {"local_cnn": h1_local},
+        "two_hand": {
+            "local_cnn": h2_local,
+            "context_tr": h2_ctx,
+        },
+    }
+    if include_explicit:
+        raw_1h = raw["one_hand"]["explicit"]
+        raw_2h = raw["two_hand"]["explicit"]
+        out["one_hand"]["explicit"] = (
+            scaler_1h.transform(raw_1h) if scaler_1h is not None else l2_normalize(raw_1h)
+        )
+        out["two_hand"]["explicit"] = (
+            scaler_2h.transform(raw_2h) if scaler_2h is not None else l2_normalize(raw_2h)
+        )
+    return out
 
 
 def count_parameters(model: nn.Module) -> int:
