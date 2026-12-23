@@ -97,3 +97,31 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
 - **Key Takeaways:**
   - Simple `train`-fitted mean-centering (`center`, zero hyperparameters) removes MAE cone anisotropy without distorting tempo-carrying principal components or amplifying dead CNN channels, unlocking strong multi-axis synergy across both `iidx_dp` and OOD `bms_delta`.
 - **Decision:** **Adopted** `train`-fitted mean-centering (`AxisCenterCalibrator`) onto `main` as the default calibration for learned retrieval axes; kept the full 14-variant ablation script archived on `exp/axis-calibration`.
+
+### Run 4: Stage 2 Factorized Contrastive Alignment (`Choice B`, Self-Augmented InfoNCE + Gated 1H-Mirror Hinge)
+
+- **ID / Branch:** `exp/stage2-contrastive` (`d552824`, archived off `main`)
+- **Date:** `2026-12-24`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), trained on `train` (`iidx_dp` only, `1,730` charts), evaluated on Tier 1 synthetic probes and Tier 2 `val` (`7,722` `iidx_dp` + `1,362` `bms_delta` 4-bar passages; `test` sealed)
+- **Change & Hypothesis:** Fine-tune the Run 1 Stage 1 checkpoints (`2,000` steps, `batch_size=32`, `backbone_lr=5e-5`, `head_lr=3e-4`, FP16 AMP) with three residual MLP projection heads (`1h_local`, `2h_local`, `2h_ctx`, initialized with Stage 1 `train` means), same-song-masked InfoNCE (`τ=0.07`, positives: `±0.5`-beat shift + `±8%` tempo + `8%` tap drop + `±12 ms` jitter; structural hard negatives: `tempo_warp_far`, asymmetry-gated `time_reverse`, `jackify`, `strip_holds`, `cross_hand_shift`), a `0.5`-weighted MAE anchor, and an asymmetry-gated soft hinge ranking loss (`margin=0.08`, `weight=0.25`, `onset_grid_mismatch >= 0.35`) for `1H-MIRROR` (`1↔7`) views. Hypothesis: factorized contrastive alignment sharpens structural discrimination (`stair direction`, `trill vs. jack`, `cross-hand sync`) while keeping `1H-MIRROR` in the same pattern family and improving Tier 2 retrieval over Run 3 (`center`).
+- **Baseline:** Run 1 + Run 3 (`Stage 1 MAE` + `train`-fitted mean-centering `center`, seeds `42, 43, 44`)
+- **Seeds:** `42, 43, 44` (initialized from matching Run 1 `latest.pt` checkpoints)
+- **Results (strictly separated by evidence type):**
+  - *Contrastive & auxiliary loss (`val` batches):* converged monotonically across all 3 seeds (`val_loss` `2.05–2.29` at step 250 → `0.400–0.608` at step 2000; `val_loss_flip` `0.12 → 0.023–0.047`; `val_acc_2h_ctx_hard` `0.77–0.86`; `val_acc_2h_ctx_flip` `0.81–0.89`; `val_loss_mae` `0.084–0.105`). Exact 1P↔2P mirror invariance preserved (`mirror_mean_cos = 1.0000`).
+  - *Tier 1 synthetic probes (tempo-controlled):*
+    - `1H local_cnn`: `0.8148 ± 0.0524` → **`0.5926 ± 0.1048`** (`-0.2222`; hold margins grew strongly to `+0.71`/`+0.96`, but `1h_denim_vs_wide_chord` fell to `0/3`, `1h_fast_landing_vs_bare_scratch` `1/3` with margin `-0.41`, `1h_trill_vs_jack` `1/3`).
+    - `1H combined`: `0.9630 ± 0.0524` → **`0.9259 ± 0.1047`**.
+    - `2H local_cnn`: `1.0000 ± 0.0000` → **`0.9333 ± 0.0943`**; `2H context_tr`: `0.8667 ± 0.0943` → **`0.8000 ± 0.0000`**; `2H combined`: `0.8000 ± 0.0000`.
+  - *Tier 2 real `val` proxy retrieval (`iidx_dp`, `7,686` queries):*
+    - `1H local_cnn` MRR: `0.4651 ± 0.0044` → **`0.2893 ± 0.0149`** (`-0.1758`); `1H combined` MRR: `0.5207 ± 0.0131` → **`0.3344 ± 0.0142`** (`-0.1863`).
+    - `2H local_cnn` MRR: `0.5150 ± 0.0050` → **`0.2559 ± 0.0119`** (`-0.2591`); `2H context_tr` MRR: `0.5252 ± 0.0027` → **`0.2173 ± 0.0026`** (`-0.3079`).
+    - `2H combined`: `R@1 0.5459 / R@5 0.8243 / MRR 0.6684` → **`R@1 0.2490 ± 0.0086 / R@5 0.4425 ± 0.0134 / MRR 0.3459 ± 0.0104`** (`-0.3225` MRR; below `explicit` alone `0.4155`).
+  - *Tier 2 real `val` proxy retrieval (`bms_delta`, `1,316` queries, zero-shot OOD):*
+    - `2H combined`: `R@1 0.7794 / MRR 0.8466` → **`R@1 0.4428 ± 0.0466 / MRR 0.5512 ± 0.0387`** (`-0.2954` MRR; below `explicit` alone `0.6261`).
+  - *Geometry & backbone-vs-head diagnostics (`seed 42`, `val` only):*
+    - On a 50-chart `iidx_dp` `val` slice (`2H combined` MRR): `Stage 1 + center` `0.9316` → `Stage 2 fine-tuned backbone (no heads)` `0.7080` → `Full Stage 2 (with heads)` `0.5886` (both backbone drift and MLP projection heads hurt retrieval).
+    - On 58 `val` passages: `2H context_tr` effective rank collapsed (`15.3 → 6.1 / 384`); `positive` cosine rose (`+0.39 → +0.96`), while `tempo_1.38x` cosine *increased* (`-0.19 → +0.39` 1H, `+0.12 → +0.51` 2H), and `1H-MIRROR` (`0.66–0.74`) was pushed farther than `time_reverse` (`0.82–0.94`) and `jackify` (`0.86–0.92`).
+- **Key Takeaways:**
+  - Heavy self-positive augmentations (`±0.5` beat shift + `±8%` tempo + drop + jitter) combined with instance-discrimination InfoNCE induced a coarse lane-occupancy/hold shortcut that collapsed `context_tr` rank (`15.3 → 6.1`), weakened tempo selectivity, and overwrote Stage 1's cross-passage chart-style features.
+  - Firing the `1H-MIRROR` hinge on 100% of batches while each structural hard negative appeared only ~20–25% of the time inverted the intended ordering (`1H-MIRROR` separated more strongly than `time_reverse` and `jackify`).
+- **Decision:** **Rejected** self-augmented instance-discrimination Stage 2 contrastive alignment. Keep Run 1 + Run 3 (`Stage 1 MAE` + `train`-fitted mean-centering) on `main` and leave `exp/stage2-contrastive` archived. Run Tier 3 blind human A/B judging on the adopted `Run 3` baseline before considering any future metric-learning stage (which, if revisited, should freeze the backbone, use multi-passage/real positives, and rebalance negative frequencies).

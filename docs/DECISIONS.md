@@ -18,6 +18,7 @@ Record confirmed decisions here so future sessions do not re-litigate settled ch
 | 2026-12-23 | Adopt the shared-stem canonical 1D CNN + 4-layer side-aware RoPE Transformer (`DPChartEncoder`, `2.34M` params) pretrained with Stage 1 mixed joint/single-hand Masked Span Reconstruction (`iidx_dp` baseline) onto `main`. | Verified across 3 seeds (`42, 43, 44`) on `val` (`iidx_dp` 2H `context_tr` `R@1 0.3777 ± 0.0039` / `MRR 0.5221 ± 0.0045` vs. `B1` `0.3316 / 0.4771` and `B0` `0.3123 / 0.4155`, exact mirror invariance `1.0000`). See [EXPERIMENTS.md](EXPERIMENTS.md) for anisotropy and OOD `bms_delta` follow-ups. |
 | 2026-12-24 | Keep `--sources iidx_dp` (`DP10–12`) as the default Stage 1 pretraining source mix; reject unweighted `+BMS δ` mixing. | Matched 3-seed Run 2 ablation (`iidx_dp + bms_delta`, `23.7%` BMS) regressed every learned axis on Tier 1 synthetic hold/scratch/spread probes, tripled `iidx_dp` `val` cross-seed std (`±0.004 → ±0.015`), and gave zero retrieval gain on `bms_delta` `val` over Run 1's zero-shot transfer. Keep `bms_delta` in the corpus for OOD evaluation and future source-conditioned/reweighted tests only. |
 | 2026-12-24 | Adopt `train`-fitted mean-centering (`AxisCenterCalibrator`, saved as `axis_calibrator.npz`) for learned retrieval axes (`local_cnn`, `context_tr`) alongside z-scored `explicit` descriptors. | 3-seed Run 3 ablation (`exp/axis-calibration`) showed simple mean-centering eliminates MAE cone anisotropy (`cos ~0.95 → ~0.06`), preserves tempo-carrying variance (which `abtt`/`whitening` damaged on Tier 1) and exact `1.0000` mirror invariance, and lifts `val` `combined` MRR from `0.3264 → 0.5207` (1H), `0.4757 → 0.6684` (2H `iidx_dp`), and `0.6887 → 0.8466` (2H `bms_delta`). |
+| 2026-12-24 | Reject self-augmented Stage 2 instance-discrimination contrastive fine-tuning (`exp/stage2-contrastive`); keep `Stage 1 MAE + train-fitted mean-centering` as the active retrieval model on `main`. | 3-seed Run 4 (`2,000` steps, Choice B InfoNCE + 100%-frequency gated `1H-MIRROR` hinge) converged on contrastive loss but collapsed `2H context_tr` effective rank (`15.3 → 6.1`), regressed Tier 1 (`1H local_cnn` `0.8148 → 0.5926`), and halved Tier 2 `val` `combined` MRR (`iidx_dp` `0.6684 → 0.3459`, `bms_delta` `0.8466 → 0.5512`) below `explicit` alone. Archived on `exp/stage2-contrastive`; see [EXPERIMENTS.md](EXPERIMENTS.md). |
 
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)
 
@@ -32,7 +33,7 @@ These preferences were stated by the user during `iidx_dp_production` work. They
 
 ## Open Questions
 
-- Tier 3 blind A/B human play-feel validation (`mean-centered Stage 1 MAE combined` vs. `B0` explicit) and whether Stage 2 contrastive alignment is needed afterwards.
+- Tier 3 blind A/B human play-feel validation (`mean-centered Stage 1 MAE combined` vs. `B0` explicit) to identify real retrieval errors before considering any future metric-learning stage (e.g., frozen-backbone or human-pair/multi-passage tuning).
 - Downstream difficulty and segmentation heads on top of the adopted backbone (and whether source-conditioned/downweighted BMS helps difficulty later).
 - Documentation language preference if Korean docs are preferred later.
 - License and GitHub visibility / remote repository.
