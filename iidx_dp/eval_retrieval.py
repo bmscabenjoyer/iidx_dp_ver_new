@@ -70,10 +70,17 @@ def weighted_cosine_matrix(
     weights: dict[str, float],
 ) -> np.ndarray:
     """Compute weighted cosine similarity `(N_q, N_c)` across L2-normalized axes."""
+    missing = sorted(
+        axis
+        for axis, w in weights.items()
+        if w > 0.0 and (axis not in query_axes or axis not in cand_axes)
+    )
+    if missing:
+        raise ValueError(f"Positive-weight axes missing from query or candidate: {missing}")
     total_w = 0.0
     sim: np.ndarray | None = None
     for axis, w in weights.items():
-        if w == 0.0 or axis not in query_axes or axis not in cand_axes:
+        if w == 0.0:
             continue
         q = l2_normalize(query_axes[axis])
         c = l2_normalize(cand_axes[axis])
@@ -686,6 +693,7 @@ def _evaluate_tier2_from_encoded(
     mirror_encoded_by_source: dict[str, dict[str, dict[str, np.ndarray]]],
     *,
     weights: dict[str, float] | None = None,
+    mirror_positions_by_source: dict[str, list[int]] | None = None,
 ) -> dict[str, dict]:
     w = weights or DEFAULT_AXIS_WEIGHTS
     by_source: dict[str, list[int]] = {}
@@ -719,15 +727,31 @@ def _evaluate_tier2_from_encoded(
                         m_count = len(next(iter(m_axes.values())))
                         if m_count > 0:
                             m_sim = weighted_cosine_matrix(m_axes, sub_axes, cfg_w)
-                            diag = np.diag(m_sim[:, :m_count])
-                            top1 = (np.argmax(m_sim, axis=1) == np.arange(m_count)).mean()
+                            if mirror_positions_by_source is not None:
+                                match_positions = np.asarray(
+                                    mirror_positions_by_source.get(source, []), dtype=np.int64
+                                )
+                            else:
+                                match_positions = np.arange(m_count, dtype=np.int64)
+                            matched = m_sim[np.arange(m_count), match_positions]
+                            top1 = (np.argmax(m_sim, axis=1) == match_positions).mean()
                             metrics["mirror_recall@1"] = round(float(top1), 4)
-                            metrics["mirror_mean_cos"] = round(float(diag.mean()), 4)
+                            metrics["mirror_mean_cos"] = round(float(matched.mean()), 4)
                 mode_report[label] = metrics
             src_report[mode] = mode_report
 
         out[source] = src_report
     return out
+
+
+def _evenly_spaced_positions(n: int, limit: int) -> list[int]:
+    """Select up to `limit` positions evenly spaced across `0..n-1`."""
+    if n <= 0 or limit <= 0:
+        return []
+    m = min(n, limit)
+    if m == 1:
+        return [0]
+    return [int(j * (n - 1) // (m - 1)) for j in range(m)]
 
 
 def evaluate_tier2_val_proxy(
@@ -746,13 +770,22 @@ def evaluate_tier2_val_proxy(
     for i, p in enumerate(specs):
         by_source.setdefault(p.source, []).append(i)
     mirror_by_source: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    mirror_positions_by_source: dict[str, list[int]] = {}
     for source, idx_list in by_source.items():
-        m_count = min(len(idx_list), mirror_subset)
-        if m_count > 0:
-            m_samples = [mirror_sample(samples[idx_list[j]]) for j in range(m_count)]
+        positions = _evenly_spaced_positions(len(idx_list), mirror_subset)
+        if positions:
+            m_samples = [mirror_sample(samples[idx_list[j]]) for j in positions]
             mirror_by_source[source] = encode_samples_fn(m_samples)
+            mirror_positions_by_source[source] = positions
 
-    return _evaluate_tier2_from_encoded(specs, mean_log_bpm, encoded_all, mirror_by_source, weights=weights)
+    return _evaluate_tier2_from_encoded(
+        specs,
+        mean_log_bpm,
+        encoded_all,
+        mirror_by_source,
+        weights=weights,
+        mirror_positions_by_source=mirror_positions_by_source,
+    )
 
 
 def evaluate_tier2_val_corpus(
@@ -769,7 +802,7 @@ def evaluate_tier2_val_corpus(
     specs: list[PassageSpec] = []
     bpms: list[float] = []
     accum: dict[str, dict[str, list[np.ndarray]]] = {"one_hand": {}, "two_hand": {}}
-    mirror_buf: dict[str, list[TimeGridSample]] = {}
+    source_counts: dict[str, int] = {}
 
     for b_specs, b_samples in iter_split_passage_batches(
         corpus,
@@ -785,9 +818,31 @@ def evaluate_tier2_val_corpus(
         for p, s in zip(b_specs, b_samples):
             specs.append(p)
             bpms.append(float(s.rhythm[:, 0].mean()))
-            mb = mirror_buf.setdefault(p.source, [])
-            if len(mb) < mirror_subset:
-                mb.append(mirror_sample(s))
+            source_counts[p.source] = source_counts.get(p.source, 0) + 1
+
+    mirror_positions_by_source = {
+        source: _evenly_spaced_positions(count, mirror_subset)
+        for source, count in source_counts.items()
+    }
+    selected_by_source = {
+        source: set(positions) for source, positions in mirror_positions_by_source.items()
+    }
+    mirror_buf: dict[str, list[TimeGridSample]] = {source: [] for source in source_counts}
+
+    # Second streaming pass: materialize only the selected source passages.
+    seen_counts: dict[str, int] = {}
+    for b_specs, b_samples in iter_split_passage_batches(
+        corpus,
+        "val",
+        stride_bars=stride_bars,
+        batch_size=batch_size,
+        max_charts=max_charts,
+    ):
+        for p, s in zip(b_specs, b_samples):
+            pos = seen_counts.get(p.source, 0)
+            seen_counts[p.source] = pos + 1
+            if pos in selected_by_source.get(p.source, set()):
+                mirror_buf[p.source].append(mirror_sample(s))
 
     encoded_all: dict[str, dict[str, np.ndarray]] = {
         mode: {axis: np.concatenate(parts, axis=0) for axis, parts in axes.items()}
@@ -814,4 +869,5 @@ def evaluate_tier2_val_corpus(
         encoded_all,
         mirror_by_source,
         weights=weights,
+        mirror_positions_by_source=mirror_positions_by_source,
     )

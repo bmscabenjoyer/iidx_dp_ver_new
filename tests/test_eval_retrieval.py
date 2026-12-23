@@ -11,6 +11,7 @@ from iidx_dp.eval_retrieval import (
     encode_explicit_axes,
     evaluate_tier1_synthetic,
     evaluate_tier2_val_proxy,
+    iter_split_passage_batches,
     weighted_cosine_matrix,
 )
 from iidx_dp.time_grid import PassageSpec, TimeGridSample
@@ -78,6 +79,70 @@ class TestEvalRetrieval(unittest.TestCase):
         c = {"a": np.array([[1.0, 0.0]], dtype=np.float32), "b": np.array([[1.0, 0.0]], dtype=np.float32)}
         sim = weighted_cosine_matrix(q, c, {"a": 0.75, "b": 0.25})
         self.assertAlmostEqual(float(sim[0, 0]), 0.75, places=5)
+
+    def test_weighted_cosine_raises_on_missing_positive_weight_axis(self) -> None:
+        q = {"explicit": np.array([[1.0, 0.0]], dtype=np.float32)}
+        c = {"explicit": np.array([[1.0, 0.0]], dtype=np.float32)}
+        with self.assertRaises(ValueError):
+            weighted_cosine_matrix(q, c, {"explicit": 0.5, "local_cnn": 0.5})
+        # Zero-weight missing axes are ignored.
+        sim = weighted_cosine_matrix(q, c, {"explicit": 1.0, "local_cnn": 0.0})
+        self.assertAlmostEqual(float(sim[0, 0]), 1.0, places=5)
+
+    def test_iter_split_passage_batches_rejects_sealed_test_split(self) -> None:
+        with self.assertRaises(PermissionError):
+            list(iter_split_passage_batches(object(), "test"))
+
+    def test_tier2_mirror_subset_is_evenly_spaced_non_prefix(self) -> None:
+        n = 5
+        ids = [f"c{j}" for j in range(n)]
+        selected = {0, 2, 4}  # evenly spaced positions for mirror_subset=3
+        samples: list[TimeGridSample] = []
+        specs: list[PassageSpec] = []
+        for j in range(n):
+            h1 = np.zeros((1, 8, 9), dtype=np.float32)
+            h2 = np.zeros((1, 8, 9), dtype=np.float32)
+            h1[0, 0, j] = 1.0
+            # For selected positions mirroring preserves the feature; for others it does not.
+            h2[0, 0, j if j in selected else (j + 1) % n] = 1.0
+            sample = TimeGridSample(
+                chart_id=ids[j],
+                start_ms=0.0,
+                end_ms=100.0,
+                start_beat=0.0,
+                end_beat=16.0,
+                frame_ms=10.0,
+                hand_1p=h1,
+                hand_2p=h2,
+                rhythm=np.zeros((1, 6), dtype=np.float32),
+            )
+            samples.append(sample)
+            specs.append(
+                PassageSpec(
+                    chart_id=ids[j],
+                    chart_idx=j,
+                    source="iidx_dp",
+                    start_beat=0.0,
+                    end_beat=16.0,
+                    start_ms=0.0,
+                    end_ms=100.0,
+                    start_event_idx=0,
+                    end_event_idx=4,
+                    n_active_events=4,
+                )
+            )
+
+        def fake_encoder(xs: list[TimeGridSample]) -> dict[str, dict[str, np.ndarray]]:
+            feats = np.stack(
+                [np.concatenate([s.hand_1p[0, 0, :n], s.hand_2p[0, 0, :n]]) for s in xs],
+                axis=0,
+            ).astype(np.float32)
+            return {"two_hand": {"explicit": feats}}
+
+        report = evaluate_tier2_val_proxy(specs, samples, fake_encoder, mirror_subset=3)
+        metrics = report["iidx_dp"]["two_hand"]["explicit"]
+        self.assertAlmostEqual(metrics["mirror_mean_cos"], 1.0, places=5)
+        self.assertAlmostEqual(metrics["mirror_recall@1"], 1.0, places=5)
 
 
 if __name__ == "__main__":
