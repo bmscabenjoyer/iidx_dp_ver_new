@@ -12,8 +12,6 @@ from iidx_dp.build_corpus import (
     decode_bms_events_json,
     decode_iidx_dense,
     normalize_diftype,
-    parse_ereter_ratings_html,
-    parse_ereter_stats_html,
 )
 from iidx_dp.corpus import (
     HOLD_ACTIVE,
@@ -27,69 +25,6 @@ from iidx_dp.corpus import (
 
 
 class TestBuildCorpusHelpers(unittest.TestCase):
-    def test_parse_ereter_ratings_html_preserves_precision_and_counts(self) -> None:
-        html = """
-        <html><body>
-        <table>
-          <thead><tr>
-            <th>☆</th><th>Title</th><th>EC diff</th><th>HC diff</th><th>EXH diff</th>
-            <th>EC count</th><th>HC count</th><th>EXH count</th>
-          </tr></thead>
-          <tbody>
-            <tr><td colspan="8">spacer</td></tr>
-            <tr>
-              <td>☆11.6</td>
-              <td><a href="/iidxranking/1515/">Kailua (ANOTHER)</a></td>
-              <td sort-value="0.7543992561531587">★0.8</td>
-              <td sort-value="3.863139662214569">★3.9</td>
-              <td sort-value="7.945825288723665">★7.9</td>
-              <td>3,024</td>
-              <td>2,340</td>
-              <td>825</td>
-            </tr>
-          </tbody>
-        </table>
-        <!-- Cloned sticky header table should be ignored -->
-        <table><thead><tr><th>Bad</th></tr></thead><tbody><tr><td>ignored</td></tr></tbody></table>
-        </body></html>
-        """
-        parsed = parse_ereter_ratings_html(html)
-        self.assertEqual(len(parsed), 1)
-        rec = parsed["https://ereter.net/iidxranking/1515/"]
-        self.assertAlmostEqual(rec["iidx_rating_stat"], 11.6)
-        self.assertAlmostEqual(rec["iidx_rating_ec"], 0.7543992561531587, places=15)
-        self.assertAlmostEqual(rec["iidx_rating_hc"], 3.863139662214569, places=15)
-        self.assertAlmostEqual(rec["iidx_rating_exh"], 7.945825288723665, places=15)
-        self.assertEqual(rec["iidx_analytics_count_ec"], 3024)
-        self.assertEqual(rec["iidx_analytics_count_hc"], 2340)
-        self.assertEqual(rec["iidx_analytics_count_exh"], 825)
-
-    def test_parse_ereter_stats_html_preserves_maxcl_label_and_code(self) -> None:
-        html = """
-        <table>
-          <thead><tr>
-            <th>☆</th><th>Title</th><th>FC</th><th>EXH</th><th>HC</th><th>EC</th>
-            <th>AAA</th><th>AA</th><th>A</th><th>MAXSC</th><th>MAXCL</th>
-          </tr></thead>
-          <tbody>
-            <tr>
-              <td>☆12</td>
-              <td><a href="/iidxranking/42/">Test (ANOTHER)</a></td>
-              <td>14</td><td>294</td><td>1,393</td><td>2,388</td>
-              <td>69</td><td>406</td><td>1,149</td>
-              <td sort-value="96.25">96.25%</td>
-              <td sort-value="7">FULLCOMBO</td>
-            </tr>
-          </tbody>
-        </table>
-        """
-        parsed = parse_ereter_stats_html(html, 12)
-        rec = parsed["https://ereter.net/iidxranking/42/"]
-        self.assertEqual(rec["iidx_count_ec"], 2388)
-        self.assertAlmostEqual(rec["iidx_max_score_pct"], 96.25)
-        self.assertEqual(rec["iidx_max_clear_label"], "FULLCOMBO")
-        self.assertEqual(rec["iidx_max_clear_code"], 7)
-
     def test_decode_iidx_dense_chained_mss_and_bpm_in_rest(self) -> None:
         arr = np.zeros((192, 17), dtype=np.uint32)
         arr[:96, 16] = 15000  # 150 BPM for beats 0..2

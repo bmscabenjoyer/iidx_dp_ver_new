@@ -27,9 +27,7 @@ import shutil
 import unicodedata
 from datetime import datetime, timezone
 from fractions import Fraction
-from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin
 
 import numpy as np
 import pandas as pd
@@ -48,6 +46,7 @@ from .corpus import (
     sha256_file,
     validate_hold_state,
 )
+from .parse_ereter import parse_ereter_ratings_html, parse_ereter_stats_html
 
 ROWS_PER_BEAT = 48
 ROWS_PER_UNIT = 4 * ROWS_PER_BEAT
@@ -55,31 +54,6 @@ SP_OR_DP_COLUMNS = 17
 ENDPOINT_KIND = {2: 0, 4: 1, 6: 2, 8: 3}  # CN, HCN, BSS, MSS
 BODY_KIND = {3: 0, 5: 1, 7: 2, 9: 3}
 
-ERETER_RATINGS_URL = "https://ereter.net/iidxsongs/analytics/perlevel/"
-ERETER_STATS_URL_TEMPLATE = "https://ereter.net/iidxsongs/stat/level/{level}/"
-EXPECTED_RATINGS_HEADERS = [
-    "☆",
-    "Title",
-    "EC diff",
-    "HC diff",
-    "EXH diff",
-    "EC count",
-    "HC count",
-    "EXH count",
-]
-EXPECTED_STATS_HEADERS = [
-    "☆",
-    "Title",
-    "FC",
-    "EXH",
-    "HC",
-    "EC",
-    "AAA",
-    "AA",
-    "A",
-    "MAXSC",
-    "MAXCL",
-]
 DIFTYPE_RE = re.compile(r"\[(?:SP|DP)\s+([^\]]+)\]")
 SPLIT_PRIORITY = ("test", "val", "train")
 
@@ -113,186 +87,6 @@ FLOAT64_COLUMNS = (
     "bms_rate_ec_pct",
     "bms_rate_hc_pct",
 )
-
-
-# ---------------------------------------------------------------------------
-# Minimal stdlib HTML table parser for saved Ereter snapshots
-# ---------------------------------------------------------------------------
-
-
-class _FirstTableParser(HTMLParser):
-    """Extract headers and body cell text/attrs/links from the first <table>."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.in_table = False
-        self.done = False
-        self.in_thead = False
-        self.in_tbody = False
-        self.in_row = False
-        self.in_cell = False
-        self.cell_tag = ""
-        self.cell_text: list[str] = []
-        self.cell_attrs: dict[str, str] = {}
-        self.cell_href: str | None = None
-        self.current_row: list[dict] = []
-        self.headers: list[str] = []
-        self.rows: list[list[dict]] = []
-        self.table_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.done:
-            return
-        attr_map = {k: (v or "") for k, v in attrs}
-        if tag == "table":
-            self.table_depth += 1
-            if not self.in_table:
-                self.in_table = True
-            return
-        if not self.in_table or self.table_depth != 1:
-            return
-        if tag == "thead":
-            self.in_thead = True
-        elif tag == "tbody":
-            self.in_tbody = True
-        elif tag == "tr":
-            self.in_row = True
-            self.current_row = []
-        elif tag in ("th", "td") and self.in_row:
-            self.in_cell = True
-            self.cell_tag = tag
-            self.cell_text = []
-            self.cell_attrs = attr_map
-            self.cell_href = None
-        elif tag == "a" and self.in_cell and self.cell_href is None and "href" in attr_map:
-            self.cell_href = attr_map["href"]
-
-    def handle_data(self, data: str) -> None:
-        if self.in_cell and not self.done:
-            self.cell_text.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if self.done:
-            return
-        if tag == "table" and self.in_table:
-            self.table_depth -= 1
-            if self.table_depth == 0:
-                self.in_table = False
-                self.done = True
-            return
-        if not self.in_table or self.table_depth != 1:
-            return
-        if tag == "thead":
-            self.in_thead = False
-        elif tag == "tbody":
-            self.in_tbody = False
-        elif tag in ("th", "td") and self.in_cell and tag == self.cell_tag:
-            text = re.sub(r"\s+", " ", "".join(self.cell_text)).strip()
-            self.current_row.append(
-                {"text": text, "attrs": self.cell_attrs, "href": self.cell_href}
-            )
-            self.in_cell = False
-        elif tag == "tr" and self.in_row:
-            self.in_row = False
-            if self.in_thead and not self.headers and self.current_row:
-                self.headers = [cell["text"] for cell in self.current_row]
-            elif self.in_tbody and self.current_row:
-                if len(self.current_row) == 1 and "colspan" in self.current_row[0]["attrs"]:
-                    return
-                self.rows.append(self.current_row)
-
-
-def _parse_optional_float(raw: str, *, context: str) -> float:
-    text = raw.strip()
-    if text in ("", "-", "—", "★-", "☆-"):
-        return float("nan")
-    match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
-    if match is None:
-        raise ValueError(f"Unrecognised float for {context}: {raw!r}")
-    return float(match.group())
-
-
-def _parse_optional_int(raw: str, *, context: str) -> int | None:
-    text = raw.strip().replace(",", "")
-    if text in ("", "-", "—"):
-        return None
-    if not text.lstrip("+-").isdigit():
-        raise ValueError(f"Unrecognised integer for {context}: {raw!r}")
-    return int(text)
-
-
-def _extract_first_table(html: str, source_name: str) -> tuple[list[str], list[list[dict]]]:
-    parser = _FirstTableParser()
-    parser.feed(html)
-    if not parser.headers or not parser.rows:
-        raise ValueError(f"No headers or data rows found in {source_name}")
-    return parser.headers, parser.rows
-
-
-def parse_ereter_ratings_html(html: str, base_url: str = ERETER_RATINGS_URL) -> dict[str, dict]:
-    """Parse saved Ereter ratings.html preserving full sort-value precision and counts."""
-    headers, rows = _extract_first_table(html, "ratings.html")
-    if headers != EXPECTED_RATINGS_HEADERS:
-        raise ValueError(f"Unexpected ratings.html headers: {headers!r}")
-    records: dict[str, dict] = {}
-    for row in rows:
-        if len(row) != len(headers):
-            raise ValueError(f"Unexpected ratings.html row width: {len(row)}")
-        href = row[1]["href"]
-        if not href:
-            raise ValueError(f"Missing Ereter chart link for {row[1]['text']!r}")
-        url = urljoin(base_url, href)
-        if url in records:
-            raise ValueError(f"Duplicate Ereter URL in ratings.html: {url}")
-        records[url] = {
-            "iidx_rating_stat": _parse_optional_float(row[0]["text"], context="rating_stat"),
-            "iidx_rating_ec": _parse_optional_float(
-                row[2]["attrs"].get("sort-value") or row[2]["text"], context="rating_ec"
-            ),
-            "iidx_rating_hc": _parse_optional_float(
-                row[3]["attrs"].get("sort-value") or row[3]["text"], context="rating_hc"
-            ),
-            "iidx_rating_exh": _parse_optional_float(
-                row[4]["attrs"].get("sort-value") or row[4]["text"], context="rating_exh"
-            ),
-            "iidx_analytics_count_ec": _parse_optional_int(row[5]["text"], context="analytics_ec"),
-            "iidx_analytics_count_hc": _parse_optional_int(row[6]["text"], context="analytics_hc"),
-            "iidx_analytics_count_exh": _parse_optional_int(row[7]["text"], context="analytics_exh"),
-        }
-    return records
-
-
-def parse_ereter_stats_html(html: str, level: int) -> dict[str, dict]:
-    """Parse saved Ereter stats_{level}.html preserving MAXCL label and numeric code."""
-    headers, rows = _extract_first_table(html, f"stats_{level}.html")
-    if headers != EXPECTED_STATS_HEADERS:
-        raise ValueError(f"Unexpected stats_{level}.html headers: {headers!r}")
-    base_url = ERETER_STATS_URL_TEMPLATE.format(level=level)
-    records: dict[str, dict] = {}
-    for row in rows:
-        if len(row) != len(headers):
-            raise ValueError(f"Unexpected stats_{level}.html row width: {len(row)}")
-        href = row[1]["href"]
-        if not href:
-            raise ValueError(f"Missing Ereter chart link for {row[1]['text']!r}")
-        url = urljoin(base_url, href)
-        if url in records:
-            raise ValueError(f"Duplicate Ereter URL in stats_{level}.html: {url}")
-        max_sc_raw = row[9]["attrs"].get("sort-value") or row[9]["text"]
-        max_cl_code_raw = row[10]["attrs"].get("sort-value", "")
-        records[url] = {
-            "iidx_count_fc": _parse_optional_int(row[2]["text"], context="count_fc"),
-            "iidx_count_exh": _parse_optional_int(row[3]["text"], context="count_exh"),
-            "iidx_count_hc": _parse_optional_int(row[4]["text"], context="count_hc"),
-            "iidx_count_ec": _parse_optional_int(row[5]["text"], context="count_ec"),
-            "iidx_count_aaa": _parse_optional_int(row[6]["text"], context="count_aaa"),
-            "iidx_count_aa": _parse_optional_int(row[7]["text"], context="count_aa"),
-            "iidx_count_a": _parse_optional_int(row[8]["text"], context="count_a"),
-            "iidx_max_score_pct": _parse_optional_float(max_sc_raw, context="max_score_pct"),
-            "iidx_max_clear_label": row[10]["text"].strip(),
-            "iidx_max_clear_code": _parse_optional_int(max_cl_code_raw, context="max_clear_code"),
-        }
-    return records
 
 
 # ---------------------------------------------------------------------------
@@ -663,10 +457,12 @@ def _build_iidx_charts(
             }
         )
         if ereter_url:
+            # Keep Textage chart identity (title, diftype, level) authoritative.
+            identity_keys = {"ereter_url", "ereter_id", "title", "diftype", "level"}
             if ereter_url in stats_map:
-                row.update(stats_map[ereter_url])
+                row.update({k: v for k, v in stats_map[ereter_url].items() if k not in identity_keys})
             if ereter_url in ratings_map:
-                row.update(ratings_map[ereter_url])
+                row.update({k: v for k, v in ratings_map[ereter_url].items() if k not in identity_keys})
         rows.append(row)
         arrays.append((lanes, times_ms, beats, bpm_beats, bpm_values))
 
