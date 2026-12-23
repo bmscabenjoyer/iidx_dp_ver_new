@@ -131,7 +131,7 @@ class CanonicalHandStem(nn.Module):
         mask_flag: torch.Tensor,
         rhythm: torch.Tensor,
         frame_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         x = torch.cat([hand_masked, mask_flag.unsqueeze(-1).to(hand_masked.dtype), rhythm], dim=-1)
         x = x.transpose(1, 2)  # (B, 79, T)
         if frame_mask is not None:
@@ -141,8 +141,8 @@ class CanonicalHandStem(nn.Module):
             x = x * frame_mask.unsqueeze(1).to(x.dtype)
         x, m = self.stage1(x, frame_mask)
         x, m = self.stage2(x, m)
-        x, _ = self.stage3(x, m)
-        return x.transpose(1, 2)  # (B, T//8, d_hand)
+        x, m = self.stage3(x, m)
+        return x.transpose(1, 2), m  # (B, T//8, d_hand), (B, T//8) bool or None
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -297,8 +297,11 @@ class DPChartEncoder(nn.Module):
 
         # Strictly zero masked frames before any convolution to prevent target leakage.
         x1_masked, x2_masked = apply_pre_cnn_mask_torch(hand_1p, hand_2p, mask_1p, mask_2p)
-        h_1p = self.stem(x1_masked, mask_1p, rhythm, frame_mask=frame_mask)  # (B, L, d_hand)
-        h_2p = self.stem(x2_masked, mask_2p, rhythm, frame_mask=frame_mask)  # (B, L, d_hand)
+        h_1p, stem_token_mask = self.stem(x1_masked, mask_1p, rhythm, frame_mask=frame_mask)  # (B, L, d_hand)
+        h_2p, _ = self.stem(x2_masked, mask_2p, rhythm, frame_mask=frame_mask)  # (B, L, d_hand)
+        if token_mask is None and frame_mask is not None:
+            # Padded tokens must not enter Transformer attention (their side_emb would leak).
+            token_mask = stem_token_mask
 
         h1_side = h_1p + self.side_emb[0].view(1, 1, -1)
         h2_side = h_2p + self.side_emb[1].view(1, 1, -1)
@@ -311,12 +314,37 @@ class DPChartEncoder(nn.Module):
         attn_mask: torch.Tensor | None = None
         if token_mask is not None:
             # Boolean SDPA mask: True means attend, broadcast to (B, 1, 1, L) for key masking.
-            attn_mask = token_mask.bool().view(b, 1, 1, l)
+            key_valid = token_mask.bool().view(b, 1, 1, l)
+            # All-False rows make SDPA produce NaN; allow keys so outputs stay finite.
+            no_valid_keys = ~key_valid.any(dim=-1, keepdim=True)
+            attn_mask = key_valid | no_valid_keys
 
         for blk in self.blocks:
             x = blk(x, cos, sin, attn_mask=attn_mask)
         h_dp = self.final_norm(x)
         return {"h_1p": h_1p, "h_2p": h_2p, "h_dp": h_dp}
+
+    def forward(
+        self,
+        hand_1p: torch.Tensor,
+        hand_2p: torch.Tensor,
+        rhythm: torch.Tensor,
+        mask_1p: torch.Tensor,
+        mask_2p: torch.Tensor,
+        *,
+        frame_mask: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """DDP-facing forward delegating directly to `forward_mae` for hook-based gradient sync."""
+        return self.forward_mae(
+            hand_1p,
+            hand_2p,
+            rhythm,
+            mask_1p,
+            mask_2p,
+            frame_mask=frame_mask,
+            token_mask=token_mask,
+        )
 
     def forward_mae(
         self,
@@ -435,6 +463,8 @@ def _masked_mean_max_pool(seq: torch.Tensor, mask: torch.Tensor) -> torch.Tensor
     denom = m.sum(dim=1).clamp(min=1).to(seq.dtype)
     mean_p = (seq * m.to(seq.dtype)).sum(dim=1) / denom
     max_p = seq.masked_fill(~m, -1e9).max(dim=1).values
+    has_valid = m.any(dim=1)  # (B, 1)
+    max_p = torch.where(has_valid, max_p, torch.zeros_like(max_p))
     return torch.cat([mean_p, max_p], dim=-1)
 
 
