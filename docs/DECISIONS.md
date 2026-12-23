@@ -10,6 +10,9 @@ Record confirmed decisions here so future sessions do not re-litigate settled ch
 | 2026-12-23 | Keep agent instructions in `AGENTS.md` (with `CLAUDE.md` importing `@AGENTS.md`) and write code, comments, and docs in English by default. | Single source of truth across agents; matches the repo prompt and workspace root guidelines. |
 | 2026-12-23 | Keep `main` free of experimental options, legacy shims, and unmerged prototypes. Use `feat/*`, `exp/*`, and `chore/*` branches. | Prevent repository sprawl and keep commit history readable. |
 | 2026-12-23 | Do not commit charts, ratings, corpora, weights, `runs/`, or cloud identifiers/credentials; treat sibling datasets as read-only. | Preserve data licensing/safety and clean repo size. |
+| 2026-12-23 | Use flat `iidx_dp/` package layout, `unittest`, and a minimal `pyproject.toml`. | Keeps paths shallow, matches sibling repos, avoids unnecessary test/install scaffolding. |
+| 2026-12-23 | Adopt `schema_version = 1` corpus contract ([docs/DATA_CONTRACT.md](DATA_CONTRACT.md)) with `Corpus.open(..., allow_test=False)` sealing `test` by default. | Preserves full two-hand timing, hold state/kind, BPM-in-rest changes, full-precision Ereter `sort-value`, `MAXCL`, analytics counts, and DPBMS ratings while enforcing `test` sealing structurally. |
+| 2026-12-23 | Include `DP10 + DP11 + DP12 + strict BMS δ` (3,196 charts) in the default corpus build while preserving `v14` song-to-split assignments; keep `DBR SP` separate/excluded. | Adds 976 IIDX DP10 charts offline without breaking DP11+DP12 split comparability or introducing DBR SP scratch/overlap skew. |
 
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)
 
@@ -24,8 +27,6 @@ These preferences were stated by the user during `iidx_dp_production` work. They
 
 ## Open Questions
 
-- Package layout (e.g., `iidx_dp/` vs. `src/iidx_dp/`) and dependency/lockfile tooling (`pyproject.toml` + `pip` vs. `uv`).
-- Preferred test runner (`unittest` vs. `pytest`) and linter/formatter (`ruff`).
-- First modeling architecture and which goal to build end-to-end first (data contract + baseline vs. representation learning vs. difficulty).
+- First modeling architecture and which goal to build end-to-end first (baseline vs. representation learning vs. difficulty).
 - Documentation language preference if Korean docs are preferred later.
 - License and GitHub visibility / remote repository.

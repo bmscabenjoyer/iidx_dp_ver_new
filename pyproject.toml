@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iidx-dp"
+version = "0.1.0"
+description = "Clean-slate beatmania IIDX Double Play chart representation, search, and difficulty modeling."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=14.0",
+    "beautifulsoup4>=4.12",
+]
+
+[tool.setuptools.packages.find]
+include = ["iidx_dp*"]
