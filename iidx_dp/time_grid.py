@@ -14,6 +14,8 @@ Tensor contracts:
                       3: HOLD_END
                       4..7: HOLD_KIND one-hot (CN, HCN, BSS, MSS)
                       8: SUB_FRAME_OFFSET in [0, 1) for event timing within bin
+                    On frames where HOLD_END and HOLD_START coincide, HOLD_KIND is
+                    multi-hot for both the ending and the starting hold kinds.
   rhythm:           (T, 6) float32 shared temporal/rhythm channels:
                       0: log(bpm / 150.0)
                       1: dbeat_per_frame = bpm * frame_ms / 60000.0
@@ -88,6 +90,8 @@ class TimeGridSample:
 
     def hand_flat(self, side: int) -> np.ndarray:
         """Return (T, 72) float32 flattened lane channels for side 0 (1P) or 1 (2P)."""
+        if side not in (0, 1):
+            raise ValueError(f"side must be 0 or 1, got {side!r}")
         arr = self.hand_1p if side == 0 else self.hand_2p
         return arr.reshape(self.n_frames, HAND_FLAT_CHANNELS)
 
@@ -200,6 +204,9 @@ def rasterize_window(
 
     If `n_frames` is given, the window spans `[start_ms, start_ms + n_frames * frame_ms)`
     and `end_ms` is overridden to match that exact duration.
+
+    Coincident HOLD_END|HOLD_START events set HOLD_KIND multi-hot for both the ending
+    and the starting hold kinds on that frame.
     """
     if start_ms < 0.0:
         raise ValueError(f"start_ms must be >= 0, got {start_ms}")
@@ -340,14 +347,14 @@ def extract_bar_passages(
     win_beats = float(bars * BEATS_PER_BAR)
     step_beats = float(stride_bars * BEATS_PER_BAR)
     max_beat = float(ev.beats[-1])
-    if max_beat <= 0.0:
-        return []
 
     first_bar = math.floor(float(ev.beats[0]) / BEATS_PER_BAR)
     start_beat = max(0.0, float(first_bar * BEATS_PER_BAR))
     passages: list[PassageSpec] = []
 
-    while start_beat < max_beat:
+    # Half-open [start_ms, end_ms) matches rasterize_window; stop only when end_beat > max_beat
+    # so events sitting exactly on a bar boundary (and beat-0 charts) are covered cleanly.
+    while start_beat <= max_beat:
         end_beat = start_beat + win_beats
         start_ms = time_at_beat(ev, start_beat)
         end_ms = time_at_beat(ev, end_beat)
@@ -374,7 +381,7 @@ def extract_bar_passages(
                 )
             )
         start_beat += step_beats
-        if end_beat >= max_beat:
+        if end_beat > max_beat:
             break
 
     return passages
@@ -456,5 +463,7 @@ def mirror_sample(sample: TimeGridSample) -> TimeGridSample:
 
 
 def raw_hand_columns(side: int) -> np.ndarray:
-    """Expose canonical raw-column order from corpus for downstream modules."""
+    """Expose canonical raw-column order from corpus for side 0 (1P) or 1 (2P)."""
+    if side not in (0, 1):
+        raise ValueError(f"side must be 0 or 1, got {side!r}")
     return HAND_COLUMNS[side]

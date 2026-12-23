@@ -34,6 +34,7 @@ from iidx_dp.time_grid import (
     mirror_sample,
     pad_grid_batch,
     rasterize_window,
+    raw_hand_columns,
     sample_random_crop,
 )
 
@@ -154,6 +155,44 @@ class TestTimeGrid(unittest.TestCase):
         swapped = mirror_sample(sample)
         np.testing.assert_array_equal(swapped.hand_1p, sample.hand_2p)
         np.testing.assert_array_equal(swapped.hand_2p, sample.hand_1p)
+
+    def test_terminal_boundary_and_beat_zero_passages(self) -> None:
+        # 150 BPM: beat 16 = 6400 ms. An event exactly on beat 16 must be covered and rasterizable.
+        lanes = np.zeros((2, 16), dtype=np.uint8)
+        lanes[:, 1] = TAP
+        beats = np.array([0.0, 16.0], dtype=np.float64)
+        ev = _make_events(lanes, beats, np.array([0.0]), np.array([150.0]))
+        passages = extract_bar_passages(ev, bars=4, stride_bars=2, min_events=1)
+        self.assertEqual([(p.start_beat, p.end_beat) for p in passages], [(0.0, 16.0), (8.0, 24.0)])
+        self.assertEqual(passages[1].start_event_idx, 1)
+        self.assertEqual(passages[1].end_event_idx, 2)
+        s_last = rasterize_window(ev, passages[1].start_ms, passages[1].end_ms)
+        self.assertEqual(float(s_last.hand_1p[:, 1, CH_TAP].sum()), 1.0)
+
+        # Beat-0 single-event chart still yields a passage when gated on len(ev) > 0.
+        lanes_zero = np.zeros((1, 16), dtype=np.uint8)
+        lanes_zero[0, 1] = TAP
+        ev_zero = _make_events(lanes_zero, np.array([0.0]), np.array([0.0]), np.array([150.0]))
+        passages_zero = extract_bar_passages(ev_zero, bars=4, stride_bars=2, min_events=1)
+        self.assertEqual(len(passages_zero), 1)
+        self.assertEqual((passages_zero[0].start_beat, passages_zero[0].end_beat), (0.0, 16.0))
+        self.assertEqual(passages_zero[0].n_active_events, 1)
+
+    def test_invalid_side_raises_value_error(self) -> None:
+        ev = _make_events(
+            np.zeros((1, 16), dtype=np.uint8),
+            np.array([0.5]),
+            np.array([0.0]),
+            np.array([150.0]),
+        )
+        sample = rasterize_window(ev, 0.0, 200.0)
+        for bad in (-1, 2):
+            with self.assertRaises(ValueError):
+                sample.hand_flat(bad)
+            with self.assertRaises(ValueError):
+                raw_hand_columns(bad)
+        self.assertEqual(raw_hand_columns(0).shape[0], 8)
+        self.assertEqual(raw_hand_columns(1).shape[0], 8)
 
     def test_bar_passages_random_crop_and_batch_padding(self) -> None:
         # 120 BPM -> 4 bars = 16 beats = 8000 ms. Create 8 bars (32 beats) of 8th notes.
