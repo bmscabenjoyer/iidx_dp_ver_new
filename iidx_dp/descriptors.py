@@ -163,8 +163,10 @@ def hand_descriptor(sample: TimeGridSample, side: int) -> np.ndarray:
             out[18] = float((is_chord_pair & shared_any & (~same_mask)).sum() / n_trans)
 
             fast_250 = dt_key_ms <= 250.0
-            # Same-key jack: consecutive single/chord frames sharing at least one key quickly.
-            out[19] = float((fast_250 & shared_any).sum() / n_trans)
+            # Same-key jack: repeated single key on both frames within <=250 ms; exclude
+            # anchored-axis transitions (shared key but different chord mask).
+            same_single_key = (k_sizes[:-1] == 1) & (k_sizes[1:] == 1) & same_mask
+            out[19] = float((fast_250 & same_single_key).sum() / n_trans)
 
             # Trill: A -> B -> A alternation with A != B inside 400 ms per step.
             if n_key_frames >= 3:
@@ -208,7 +210,8 @@ def hand_descriptor(sample: TimeGridSample, side: int) -> np.ndarray:
             m_dt[vl] = np.minimum(m_dt[vl], (scr_frames[vl] - far_key_frames[p2[vl] - 1]) * frame_ms)
             out[24] = float((m_dt <= 20.0).sum() / max(1, n_active))
 
-    # 5. Hold state & kind fractions.
+    # 5. Hold state & kind fractions. Ratios are frame occupancies over the whole
+    # passage: numerator = frames with the hold state/kind active, denominator = n_frames.
     hold_any = (
         (grid[:, :, CH_HOLD_START] > 0.5)
         | (grid[:, :, CH_HOLD_ACTIVE] > 0.5)
@@ -317,6 +320,8 @@ class DescriptorScaler:
         arr = np.asarray(vectors, dtype=np.float64)
         if arr.ndim != 2 or len(arr) == 0:
             raise ValueError(f"Expected non-empty 2D array, got {arr.shape}")
+        if not np.isfinite(arr).all():
+            raise ValueError("vectors must contain only finite values (no NaN or Inf)")
         mean = arr.mean(axis=0).astype(np.float32)
         std = np.maximum(arr.std(axis=0), min_std).astype(np.float32)
         return cls(mean=mean, std=std)
@@ -324,6 +329,8 @@ class DescriptorScaler:
     def transform(self, vectors: np.ndarray) -> np.ndarray:
         """Standardize and L2-normalize vectors to unit sphere for cosine similarity."""
         arr = np.asarray(vectors, dtype=np.float32)
+        if not np.isfinite(arr).all():
+            raise ValueError("vectors must contain only finite values (no NaN or Inf)")
         z = (arr - self.mean) / self.std
         norms = np.linalg.norm(z, axis=-1, keepdims=True)
         return np.where(norms > 1e-8, z / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
@@ -332,5 +339,7 @@ class DescriptorScaler:
 def l2_normalize(vectors: np.ndarray) -> np.ndarray:
     """Row-wise L2 normalization (safe on zero vectors)."""
     arr = np.asarray(vectors, dtype=np.float32)
+    if not np.isfinite(arr).all():
+        raise ValueError("vectors must contain only finite values (no NaN or Inf)")
     norms = np.linalg.norm(arr, axis=-1, keepdims=True)
     return np.where(norms > 1e-8, arr / np.maximum(norms, 1e-8), 0.0).astype(np.float32)

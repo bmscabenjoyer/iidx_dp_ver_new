@@ -14,6 +14,7 @@ from iidx_dp.descriptors import (
     TWO_HAND_DESCRIPTOR_NAMES,
     DescriptorScaler,
     hand_descriptor,
+    l2_normalize,
     two_hand_descriptor,
 )
 from iidx_dp.time_grid import mirror_sample, rasterize_window
@@ -92,6 +93,47 @@ class TestDescriptors(unittest.TestCase):
         idx_land = HAND_DESCRIPTOR_NAMES.index("fast_scratch_landing_rate")
         self.assertGreater(d_land[idx_land], 0.4)
         self.assertEqual(d_bare[idx_land], 0.0)
+
+    def test_same_key_jack_rate_excludes_anchored_axis(self) -> None:
+        beats = np.arange(0.0, 8.0, 0.25, dtype=np.float64)  # 100 ms steps
+
+        lanes_axis = np.zeros((len(beats), 16), dtype=np.uint8)
+        alt_keys = [3, 5, 7]
+        for i in range(len(beats)):
+            lanes_axis[i, 1] = TAP
+            lanes_axis[i, alt_keys[i % 3]] = TAP
+        d_axis = hand_descriptor(
+            rasterize_window(_make_ev(lanes_axis, beats, 150.0), 0.0, 3200.0), 0
+        )
+
+        lanes_jack = np.zeros((len(beats), 16), dtype=np.uint8)
+        lanes_jack[:, 1] = TAP  # repeated single key 1 every 100 ms
+        d_jack = hand_descriptor(
+            rasterize_window(_make_ev(lanes_jack, beats, 150.0), 0.0, 3200.0), 0
+        )
+
+        idx_jack = HAND_DESCRIPTOR_NAMES.index("same_key_jack_rate")
+        idx_axis = HAND_DESCRIPTOR_NAMES.index("anchored_axis_rate")
+        self.assertGreater(d_axis[idx_axis], 0.9)
+        self.assertLess(d_axis[idx_jack], 0.05)
+        self.assertGreater(d_jack[idx_jack], 0.9)
+
+    def test_scaler_and_l2_reject_nan_and_inf(self) -> None:
+        good = np.zeros((2, 4), dtype=np.float32)
+        for bad_value in (np.nan, np.inf, -np.inf):
+            bad_fit = good.copy()
+            bad_fit[0, 0] = bad_value
+            with self.assertRaises(ValueError):
+                DescriptorScaler.fit(bad_fit)
+            with self.assertRaises(ValueError):
+                l2_normalize(bad_fit)
+
+        scaler = DescriptorScaler.fit(good)
+        for bad_value in (np.nan, np.inf, -np.inf):
+            bad_transform = good.copy()
+            bad_transform[1, 2] = bad_value
+            with self.assertRaises(ValueError):
+                scaler.transform(bad_transform)
 
     def test_distinguishes_holds_and_cross_hand_sync_vs_async(self) -> None:
         beats = np.arange(0.0, 8.0, 0.5, dtype=np.float64)  # 8ths at 150 BPM = 200 ms
