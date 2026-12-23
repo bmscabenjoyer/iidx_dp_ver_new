@@ -24,7 +24,9 @@ import json
 import math
 import os
 import random
+import tempfile
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -133,6 +135,191 @@ def _select_train_indices(corpus: Corpus, sources: tuple[str, ...]) -> np.ndarra
     return all_idx[mask]
 
 
+def _resolve_amp_config(amp: str, device_type: str) -> tuple[bool, torch.dtype]:
+    """Validate AMP flags and return `(use_amp, amp_dtype)` for the target device."""
+    if amp == "none":
+        return False, torch.float32
+    if device_type == "cpu":
+        if amp == "fp16":
+            raise ValueError("--amp fp16 is not supported on CPU; use --amp bf16, auto, or none")
+        if amp == "bf16":
+            warnings.warn(
+                "--amp bf16 on CPU uses CPU bfloat16 autocast (GradScaler stays disabled)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return True, torch.bfloat16
+        return False, torch.float32
+    if amp == "auto":
+        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+            return True, torch.bfloat16
+        return True, torch.float16
+    if amp == "bf16":
+        return True, torch.bfloat16
+    if amp == "fp16":
+        return True, torch.float16
+    raise ValueError(f"Unsupported --amp mode: {amp!r}")
+
+
+def _resolve_scaler_sources(corpus: Corpus, sources: tuple[str, ...]) -> tuple[str, ...]:
+    """Keep explicit-descriptor scalers on selected sources, falling back to iidx_dp."""
+    available = set(corpus.table("train")["source"].astype(str).tolist())
+    selected = tuple(source for source in sources if source in available)
+    if selected:
+        return selected
+    if "iidx_dp" in available:
+        return ("iidx_dp",)
+    return sources
+
+
+def atomic_torch_save(obj: object, path: str | Path) -> None:
+    """Write a PyTorch object to `path` via a same-directory temp file + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    os.close(fd)
+    try:
+        torch.save(obj, tmp_name)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def validate_checkpoint_model_config(ckpt: dict, cfg: ModelConfig) -> None:
+    """Raise ValueError when a checkpoint was trained with a different model config."""
+    expected = model_config_to_dict(cfg)
+    actual = ckpt.get("model_config")
+    if actual is None:
+        raise ValueError("Checkpoint is missing model_config; cannot validate compatibility")
+    if actual != expected:
+        raise ValueError(
+            f"Checkpoint model_config mismatch: checkpoint={actual} current={expected}"
+        )
+
+
+def save_training_checkpoint(
+    path: str | Path,
+    *,
+    step: int,
+    epoch: int,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler | None,
+    seed: int,
+    corpus_fingerprint: str,
+    sources: tuple[str, ...],
+    model_config: dict,
+    best_val_loss: float | None = None,
+) -> dict:
+    """Build the full training-state dict and write it atomically."""
+    state = {
+        "step": int(step),
+        "epoch": int(epoch),
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "scaler_state": scaler.state_dict() if scaler is not None else None,
+        "seed": int(seed),
+        "corpus_fingerprint": str(corpus_fingerprint),
+        "sources": list(sources),
+        "model_config": dict(model_config),
+    }
+    if best_val_loss is not None:
+        state["best_val_loss"] = float(best_val_loss)
+    atomic_torch_save(state, path)
+    return state
+
+
+def load_training_checkpoint(
+    path: str | Path,
+    *,
+    model: torch.nn.Module,
+    cfg: ModelConfig,
+    device: torch.device | str = "cpu",
+    optimizer: torch.optim.Optimizer | None = None,
+    scaler: torch.amp.GradScaler | None = None,
+    require_full_state: bool = False,
+) -> dict:
+    """Load model (and optionally optimizer/scaler) state with config validation."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    validate_checkpoint_model_config(ckpt, cfg)
+    required = {
+        "step",
+        "epoch",
+        "model_state",
+        "optimizer_state",
+        "scaler_state",
+        "seed",
+        "corpus_fingerprint",
+        "sources",
+        "model_config",
+    }
+    if require_full_state:
+        missing = sorted(required - set(ckpt.keys()))
+        if missing:
+            raise ValueError(f"Checkpoint is missing full-state fields: {missing}")
+    model.load_state_dict(ckpt["model_state"])
+    if optimizer is not None and ckpt.get("optimizer_state") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+    if scaler is not None and ckpt.get("scaler_state") is not None:
+        scaler.load_state_dict(ckpt["scaler_state"])
+    return ckpt
+
+
+@torch.no_grad()
+def evaluate_val_mae_loss(
+    model: DPChartEncoder,
+    corpus: Corpus,
+    val_indices: np.ndarray,
+    *,
+    device: torch.device,
+    batch_size: int = 16,
+    n_batches: int = 16,
+    mask_cfg: SpanMaskConfig = SpanMaskConfig(),
+    n_frames: int = CROP_FRAMES,
+    base_seed: int = 20240101,
+    use_amp: bool = False,
+    amp_dtype: torch.dtype = torch.float32,
+) -> float | None:
+    """Compute deterministic masked-reconstruction MAE loss on `val` charts only."""
+    indices = np.asarray(val_indices, dtype=np.int64)
+    if len(indices) == 0 or n_batches <= 0 or batch_size <= 0:
+        return None
+    ds = RandomCropMAEDataset(
+        corpus,
+        indices,
+        epoch_samples=int(n_batches) * int(batch_size),
+        n_frames=n_frames,
+        mask_cfg=mask_cfg,
+        base_seed=base_seed,
+    )
+    loader = DataLoader(ds, batch_size=int(batch_size), shuffle=False, num_workers=0, drop_last=False)
+    was_training = model.training
+    model.eval()
+    total_loss = 0.0
+    n_seen = 0
+    try:
+        for batch_idx, batch in enumerate(loader):
+            if batch_idx >= n_batches:
+                break
+            h1 = batch["hand_1p"].to(device, non_blocking=True)
+            h2 = batch["hand_2p"].to(device, non_blocking=True)
+            rhy = batch["rhythm"].to(device, non_blocking=True)
+            m1 = batch["mask_1p"].to(device, non_blocking=True)
+            m2 = batch["mask_2p"].to(device, non_blocking=True)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                out = model(h1, h2, rhy, m1, m2)
+                loss = out["loss"]
+            total_loss += float(loss.item())
+            n_seen += 1
+    finally:
+        model.train(was_training)
+    return total_loss / n_seen if n_seen > 0 else None
+
+
 def run_retrieval_evaluation(
     model: DPChartEncoder,
     corpus: Corpus,
@@ -141,12 +328,14 @@ def run_retrieval_evaluation(
     eval_batch_size: int = 64,
     scaler_max_charts: int = 200,
     val_max_charts: int | None = None,
+    sources: tuple[str, ...] = ("iidx_dp",),
 ) -> dict:
     """Run Tier 1 synthetic + Tier 2 val proxy retrieval evaluation (test remains sealed)."""
+    scaler_sources = _resolve_scaler_sources(corpus, sources)
     scaler_1h, scaler_2h = fit_explicit_scalers_from_corpus(
         corpus,
         split="train",
-        sources=("iidx_dp",),
+        sources=scaler_sources,
         max_charts=scaler_max_charts,
     )
 
@@ -199,6 +388,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--joint-prob", type=float, default=0.70)
     p.add_argument("--checkpoint", type=str, default=None, help="Optional checkpoint to resume or evaluate.")
     p.add_argument("--eval-only", action="store_true", help="Skip training and run Tier 1 + Tier 2 val eval.")
+    p.add_argument("--resume", action="store_true", help="Resume full training state from --checkpoint.")
+    p.add_argument("--eval-every", type=int, default=500, help="Run val MAE loss every N steps (0 disables).")
+    p.add_argument("--val-loss-batches", type=int, default=16, help="Batches per val MAE loss evaluation.")
     p.add_argument("--skip-val-eval", action="store_true", help="Skip end-of-run Tier 1/2 val evaluation.")
     p.add_argument("--val-max-charts", type=int, default=None, help="Optional cap on val charts for smoke checks.")
     return p.parse_args(argv)
@@ -209,6 +401,9 @@ def main(argv: list[str] | None = None) -> None:
     rank, _, world_size, device = _setup_distributed()
     is_main = rank == 0
     seed_everything(args.seed + rank)
+    use_amp, amp_dtype = _resolve_amp_config(args.amp, device.type)
+    if args.resume and not args.checkpoint:
+        raise ValueError("--resume requires --checkpoint")
 
     out_dir = Path(args.out_dir)
     if is_main:
@@ -218,6 +413,7 @@ def main(argv: list[str] | None = None) -> None:
     corpus = Corpus.open(args.corpus, allow_test=False)
     sources = tuple(args.sources)
     train_indices = _select_train_indices(corpus, sources)
+    val_indices = corpus.chart_indices("val")
 
     cfg = ModelConfig(
         d_hand=args.d_hand,
@@ -228,9 +424,26 @@ def main(argv: list[str] | None = None) -> None:
     mask_cfg = SpanMaskConfig(mask_ratio=args.mask_ratio, joint_prob=args.joint_prob)
     model = DPChartEncoder(cfg).to(device)
 
+    loaded_ckpt: dict | None = None
     if args.checkpoint:
-        ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state"])
+        loaded_ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        validate_checkpoint_model_config(loaded_ckpt, cfg)
+        if not args.eval_only:
+            required_keys = {
+                "step",
+                "epoch",
+                "model_state",
+                "optimizer_state",
+                "scaler_state",
+                "seed",
+                "corpus_fingerprint",
+                "sources",
+                "model_config",
+            }
+            missing_keys = sorted(required_keys - set(loaded_ckpt.keys()))
+            if missing_keys:
+                raise ValueError(f"Checkpoint is missing full-state fields: {missing_keys}")
+        model.load_state_dict(loaded_ckpt["model_state"])
 
     if is_main:
         meta = {
@@ -256,12 +469,21 @@ def main(argv: list[str] | None = None) -> None:
         )
         optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-        use_amp = args.amp != "none" and device.type == "cuda"
-        if args.amp == "bf16" or (args.amp == "auto" and device.type == "cuda" and torch.cuda.is_bf16_supported()):
-            amp_dtype = torch.bfloat16
-        else:
-            amp_dtype = torch.float16
-        scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+        scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=use_amp and amp_dtype == torch.float16 and device.type == "cuda",
+        )
+
+        step = 0
+        epoch = 0
+        best_val_loss = float("inf")
+        if loaded_ckpt is not None:
+            optimizer.load_state_dict(loaded_ckpt["optimizer_state"])
+            if loaded_ckpt.get("scaler_state") is not None:
+                scaler.load_state_dict(loaded_ckpt["scaler_state"])
+            step = int(loaded_ckpt["step"])
+            epoch = int(loaded_ckpt["epoch"])
+            best_val_loss = float(loaded_ckpt.get("best_val_loss", float("inf")))
 
         ds = RandomCropMAEDataset(
             corpus,
@@ -280,14 +502,12 @@ def main(argv: list[str] | None = None) -> None:
         )
 
         metrics_path = out_dir / "metrics.jsonl"
-        step = 0
-        epoch = 0
         t0 = time.time()
         ddp_model.train()
+        raw_model = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
 
         while step < args.steps:
             ds.set_epoch(epoch)
-            epoch += 1
             for batch in loader:
                 if step >= args.steps:
                     break
@@ -303,7 +523,7 @@ def main(argv: list[str] | None = None) -> None:
 
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = ddp_model.module.forward_mae(h1, h2, rhy, m1, m2) if isinstance(ddp_model, DDP) else ddp_model.forward_mae(h1, h2, rhy, m1, m2)
+                    out = ddp_model(h1, h2, rhy, m1, m2)
                     loss = out["loss"]
 
                 scaler.scale(loss).backward()
@@ -328,17 +548,58 @@ def main(argv: list[str] | None = None) -> None:
                         fh.write(json.dumps(rec) + "\n")
                     print(json.dumps(rec), flush=True)
 
+                if is_main and args.eval_every > 0 and step % args.eval_every == 0:
+                    val_loss = evaluate_val_mae_loss(
+                        raw_model,
+                        corpus,
+                        val_indices,
+                        device=device,
+                        batch_size=args.batch_size,
+                        n_batches=args.val_loss_batches,
+                        mask_cfg=mask_cfg,
+                        use_amp=use_amp,
+                        amp_dtype=amp_dtype,
+                    )
+                    if val_loss is not None:
+                        val_rec = {
+                            "step": step,
+                            "val_loss": round(float(val_loss), 5),
+                            "elapsed_s": round(time.time() - t0, 1),
+                        }
+                        with metrics_path.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(val_rec) + "\n")
+                        print(json.dumps(val_rec), flush=True)
+                        if val_loss < best_val_loss:
+                            best_val_loss = float(val_loss)
+                            save_training_checkpoint(
+                                out_dir / "best.pt",
+                                step=step,
+                                epoch=epoch,
+                                model=raw_model,
+                                optimizer=optimizer,
+                                scaler=scaler,
+                                seed=args.seed,
+                                corpus_fingerprint=corpus.fingerprint,
+                                sources=sources,
+                                model_config=model_config_to_dict(cfg),
+                                best_val_loss=best_val_loss,
+                            )
+
                 if is_main and (step % args.save_every == 0 or step == args.steps):
-                    raw_model = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
-                    ckpt_obj = {
-                        "step": step,
-                        "seed": args.seed,
-                        "corpus_fingerprint": corpus.fingerprint,
-                        "sources": list(sources),
-                        "model_config": model_config_to_dict(cfg),
-                        "model_state": raw_model.state_dict(),
-                    }
-                    torch.save(ckpt_obj, out_dir / "latest.pt")
+                    save_training_checkpoint(
+                        out_dir / "latest.pt",
+                        step=step,
+                        epoch=epoch,
+                        model=raw_model,
+                        optimizer=optimizer,
+                        scaler=scaler,
+                        seed=args.seed,
+                        corpus_fingerprint=corpus.fingerprint,
+                        sources=sources,
+                        model_config=model_config_to_dict(cfg),
+                        best_val_loss=best_val_loss if best_val_loss != float("inf") else None,
+                    )
+            epoch += 1
 
     if is_main and not args.skip_val_eval:
         report = run_retrieval_evaluation(
@@ -346,6 +607,7 @@ def main(argv: list[str] | None = None) -> None:
             corpus,
             device=device,
             val_max_charts=args.val_max_charts,
+            sources=sources,
         )
         (out_dir / "val_retrieval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report["tier2_val_proxy"], indent=2), flush=True)
