@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from iidx_dp.parse_ereter import (
+    _auto_discover,
     parse_directory,
     parse_ereter_dpbms_html,
     parse_ereter_ratings_html,
@@ -97,6 +98,10 @@ class TestParseEreter(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ereter_dpbms_html(bad_html)
 
+        bad_tooltip_html = html.replace('title="92.56%"', 'title="336/363 (92.56%)"')
+        with self.assertRaises(ValueError):
+            parse_ereter_dpbms_html(bad_tooltip_html)
+
     def test_parse_directory_writes_all_outputs_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -148,6 +153,42 @@ class TestParseEreter(unittest.TestCase):
             self.assertEqual(iidx_df.loc[0, "level"], 12)
             self.assertEqual(iidx_df.loc[0, "iidx_max_clear_label"], "EX-HARD")
             self.assertAlmostEqual(iidx_df.loc[0, "iidx_rating_ec"], 1.23456789, places=8)
+
+    def test_ratings_prefers_sort_value_for_rating_stat(self) -> None:
+        html = (
+            "<table><thead><tr><th>☆</th><th>Title</th><th>EC diff</th><th>HC diff</th>"
+            "<th>EXH diff</th><th>EC count</th><th>HC count</th><th>EXH count</th></tr></thead>"
+            "<tbody><tr>"
+            '<td sort-value="12.3456">☆12.3</td>'
+            '<td><a href="/iidxranking/9/">Stat Song (ANOTHER)</a></td>'
+            '<td sort-value="1.0">★1.0</td><td sort-value="2.0">★2.0</td><td sort-value="3.0">★3.0</td>'
+            "<td>100</td><td>80</td><td>20</td>"
+            "</tr></tbody></table>"
+        )
+        rec = parse_ereter_ratings_html(html)["https://ereter.net/iidxranking/9/"]
+        self.assertAlmostEqual(rec["iidx_rating_stat"], 12.3456, places=6)
+
+    def test_auto_discover_accepts_htm_extension_and_prefers_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(_auto_discover(root), (None, {}, None))
+            for name in (
+                "ratings.htm",
+                "ratings.html",
+                "stats_10.htm",
+                "stats_11.html",
+                "stats_12.htm",
+                "dpbms_perlevel.htm",
+                "perlevel.html",
+            ):
+                (root / name).write_text("", encoding="utf-8")
+            ratings, stats, dpbms = _auto_discover(root)
+            self.assertEqual(ratings, root / "ratings.html")
+            self.assertEqual(
+                stats,
+                {10: root / "stats_10.htm", 11: root / "stats_11.html", 12: root / "stats_12.htm"},
+            )
+            self.assertEqual(dpbms, root / "dpbms_perlevel.htm")
 
 
 if __name__ == "__main__":

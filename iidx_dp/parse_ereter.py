@@ -308,7 +308,9 @@ def parse_ereter_ratings_html(
             "ereter_id": ereter_id,
             "title": title,
             "diftype": diftype,
-            "iidx_rating_stat": _parse_optional_float(row[0]["text"], context="rating_stat"),
+            "iidx_rating_stat": _parse_optional_float(
+                row[0]["attrs"].get("sort-value") or row[0]["text"], context="rating_stat"
+            ),
             "iidx_rating_ec": _parse_optional_float(
                 row[2]["attrs"].get("sort-value") or row[2]["text"], context="rating_ec"
             ),
@@ -391,11 +393,11 @@ def parse_ereter_dpbms_html(
             raise ValueError(f"Duplicate Ereter BMS ID: {bmsid}")
         seen_ids.add(bmsid)
 
-        ec_rate_raw = row[5]["attrs"].get("title", "")
-        hc_rate_raw = row[6]["attrs"].get("title", "")
-        if ec_rate_raw and not ec_rate_raw.strip().endswith("%"):
+        ec_rate_raw = row[5]["attrs"].get("title", "").strip()
+        hc_rate_raw = row[6]["attrs"].get("title", "").strip()
+        if ec_rate_raw and re.fullmatch(r"[-+]?\d+(?:\.\d+)?%", ec_rate_raw) is None:
             raise ValueError(f"Unexpected EC rate tooltip: {ec_rate_raw!r}")
-        if hc_rate_raw and not hc_rate_raw.strip().endswith("%"):
+        if hc_rate_raw and re.fullmatch(r"[-+]?\d+(?:\.\d+)?%", hc_rate_raw) is None:
             raise ValueError(f"Unexpected HC rate tooltip: {hc_rate_raw!r}")
 
         records.append(
@@ -554,19 +556,25 @@ def parse_directory(
 
 
 def _auto_discover(ereter_dir: Path) -> tuple[Path | None, dict[int, Path], Path | None]:
-    ratings = ereter_dir / "ratings.html"
-    ratings_path = ratings if ratings.is_file() else None
+    def _first(*names: str) -> Path | None:
+        for name in names:
+            candidate = ereter_dir / name
+            if candidate.is_file():
+                return candidate
+        return None
+
+    ratings_path = _first("ratings.html", "ratings.htm")
     stats_paths: dict[int, Path] = {}
     for level in (10, 11, 12):
-        candidate = ereter_dir / f"stats_{level}.html"
-        if candidate.is_file():
+        candidate = _first(f"stats_{level}.html", f"stats_{level}.htm")
+        if candidate is not None:
             stats_paths[level] = candidate
-    dpbms_path = None
-    for name in ("dpbms_perlevel.html", "perlevel.html"):
-        candidate = ereter_dir / name
-        if candidate.is_file():
-            dpbms_path = candidate
-            break
+    dpbms_path = _first(
+        "dpbms_perlevel.html",
+        "dpbms_perlevel.htm",
+        "perlevel.html",
+        "perlevel.htm",
+    )
     return ratings_path, stats_paths, dpbms_path
 
 
