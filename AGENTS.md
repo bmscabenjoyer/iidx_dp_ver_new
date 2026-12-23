@@ -74,20 +74,21 @@ Commit history is a primary deliverable of this repository:
 
 ## Worker Delegation (`dsh` / `deepseek-flash`)
 
-When it saves context or speeds up bounded work, delegate self-contained subtasks to **DeepSeek Harness (`dsh --profile headless`)** running `deepseek-flash` via the zero-MCP plugin wrapper (`$HOME/.gemini/config/plugins/deepseek-worker/scripts/dsh-worker.sh`; see the `deepseek-worker` skill for full options):
+When it saves context or speeds up bounded work, delegate self-contained subtasks to **DeepSeek Harness (`dsh --profile headless`)** running `deepseek-flash` via [tools/dsh/run.sh](tools/dsh/run.sh). It applies lean overlays (`tools/dsh/worker-{off,low,high}.patch.yml`) that disable unused `dsh-base` tools (web, subagents, workflows, todos, goals, skills, jobs) and `session-title-llm`, prune large tool outputs, cap `maxTokens`, and keep full `--json`/stderr logs in `/tmp/dsh-workers/`.
 
 ```bash
-bash "$HOME/.gemini/config/plugins/deepseek-worker/scripts/dsh-worker.sh" \
-  --cwd /abs/path/to/repo \
-  --stderr-log /tmp/dsh-task.stderr.log \
-  --permission-mode read-only \
-  --approval-policy never \
+tools/dsh/run.sh --tier off|low|high --mode read-only|workspace-write \
   "<goal, scope/constraints, verify command, concise summary format>"
 ```
 
-- **Good fits:** Read-only codebase exploration/review, isolated bug hunts, synthetic unit tests, and narrowly scoped edits (`--permission-mode workspace-write`). Parallelize independent subtasks on disjoint files or separate git worktrees (passing `--add-dir <common-.git>` if Git metadata is needed).
+- **Tiers (default `--tier low --mode read-only`):**
+  - `off` (`thinking: disabled`, `maxTokens: 8192`): symbol/path lookups, simple edits, formatting, short summaries.
+  - `low` (`reasoningEffort: low`, `maxTokens: 16384`): bounded coding, synthetic unit tests, read-only code review, bug localization.
+  - `high` (`reasoningEffort: high`, `maxTokens: 32768`): subtle bugs or multi-file refactors when `low` is insufficient.
+- **Options:** `--cwd <dir>`, `--task-file <file>`, `--session-id <id>` (resume without resending context), `--add-dir <abs-dir>` (e.g., common `.git` dir for worktrees), `--log-dir <dir>`. It automatically uses the installed `deepseek-worker` plugin wrapper when present.
+- **Good fits:** Read-only exploration/review, isolated bug hunts, synthetic unit tests, and narrowly scoped edits. Parallelize independent subtasks on disjoint files or separate git worktrees.
 - **Do not delegate:** Architecture or modeling decisions, `test`-split data handling, remote GPU jobs, trivial 1–2 tool lookups, or recursive calls when already running inside a `dsh` worker.
-- **Keep context lean:** Always pass `--stderr-log` to redirect diagnostics and reasoning tokens out of context; inspect the log tail only if the worker exits non-zero. Ask the worker for a concise final summary.
+- **Keep context lean:** Do not read logs of successful runs (`/tmp/dsh-workers/*.jsonl`, `*.stderr.log`); inspect the log tail only if the worker exits non-zero or `reason!=completed`. Ask the worker for a concise final summary.
 - **Verify every write:** After a `workspace-write` worker finishes, inspect `git status` and `git diff --stat` and run/verify the key tests directly before accepting the result.
-- **Secrets & rules apply:** Never embed API keys or secrets in prompts or logs (the wrapper loads `DEEPSEEK_API_KEY` automatically). All rules in this file—including the sealed `test` split and clean commit/branch rules—apply to workers.
+- **Secrets & rules apply:** Never embed API keys or secrets in prompts or logs (`DEEPSEEK_API_KEY` is loaded automatically). All rules in this file—including the sealed `test` split and clean commit/branch rules—apply to workers.
 
