@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import math
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 from iidx_dp.build_corpus import (
     assign_song_groups_and_splits,
+    build_corpus,
     decode_bms_events_json,
     decode_iidx_dense,
     normalize_diftype,
@@ -19,6 +23,7 @@ from iidx_dp.corpus import (
     HOLD_KIND_SHIFT,
     HOLD_START,
     TAP,
+    Corpus,
     extract_holds,
     validate_hold_state,
 )
@@ -112,6 +117,147 @@ class TestBuildCorpusHelpers(unittest.TestCase):
         self.assertIsNone(_opt_int("?"))
         self.assertIsNone(_opt_int("-"))
         self.assertEqual(_opt_int("12"), 12)
+
+    def test_build_corpus_ereter_dir_override_supports_htm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            iidx_root = root / "iidx_data"
+            bms_root = root / "bms_data"
+            ereter_dir = root / "ereter_new"
+            out_dir = root / "corpus_out"
+            (iidx_root / "dp12_active").mkdir(parents=True)
+            (iidx_root / "ereter_sources").mkdir(parents=True)
+            (bms_root / "events").mkdir(parents=True)
+            ereter_dir.mkdir(parents=True)
+
+            arr = np.zeros((192, 17), dtype=np.uint32)
+            arr[:, 16] = 15000
+            arr[0, 1] = 1
+            np.save(iidx_root / "dp12_active" / "song1.npy", arr)
+            (iidx_root / "labeled_manifest.csv").write_text(
+                "status,level,file_path,url,title,diftype,ereter_url,match_method,matched_ereter_title,match_score\n"
+                "ok,12,song1.npy,https://example.invalid/s1?a,Song One,[DP ANOTHER],"
+                "https://ereter.net/iidxranking/1/,exact,Song One,1.0\n",
+                encoding="utf-8",
+            )
+            (iidx_root / "zasa_ratings.csv").write_text(
+                "level,file_path,zasa_rating\n12,song1.npy,12.1\n", encoding="utf-8"
+            )
+
+            # Empty fallback dir ensures override is actually used.
+            ratings_hdr = (
+                "<table><thead><tr><th>☆</th><th>Title</th><th>EC diff</th><th>HC diff</th>"
+                "<th>EXH diff</th><th>EC count</th><th>HC count</th><th>EXH count</th></tr></thead><tbody>"
+            )
+            stats_hdr = (
+                "<table><thead><tr><th>☆</th><th>Title</th><th>FC</th><th>EXH</th>"
+                "<th>HC</th><th>EC</th><th>AAA</th><th>AA</th><th>A</th>"
+                "<th>MAXSC</th><th>MAXCL</th></tr></thead><tbody>"
+            )
+            (ereter_dir / "ratings.htm").write_text(
+                "\ufeff" + ratings_hdr
+                + "<tr><td>☆12.0</td><td><a href='/iidxranking/1/'>Song One (ANOTHER)</a></td>"
+                "<td sort-value='9.123456'>★9.1</td><td sort-value='10.234567'>★10.2</td>"
+                "<td sort-value='11.345678'>★11.3</td><td>150</td><td>120</td><td>30</td></tr>"
+                "</tbody></table>",
+                encoding="utf-8",
+            )
+            (ereter_dir / "stats_10.htm").write_text(
+                stats_hdr
+                + "<tr><td>☆10</td><td><a href='/iidxranking/10/'>Ten Song (HYPER)</a></td>"
+                "<td>1</td><td>10</td><td>20</td><td>30</td><td>5</td><td>15</td><td>25</td>"
+                "<td sort-value='90.0'>90.00%</td><td sort-value='7'>FULLCOMBO</td></tr>"
+                "</tbody></table>",
+                encoding="utf-8",
+            )
+            (ereter_dir / "stats_11.htm").write_text(
+                stats_hdr
+                + "<tr><td>☆11</td><td><a href='/iidxranking/11/'>Eleven Song (ANOTHER)</a></td>"
+                "<td>1</td><td>10</td><td>20</td><td>30</td><td>5</td><td>15</td><td>25</td>"
+                "<td sort-value='91.0'>91.00%</td><td sort-value='7'>FULLCOMBO</td></tr>"
+                "</tbody></table>",
+                encoding="utf-8",
+            )
+            (ereter_dir / "stats_12.htm").write_text(
+                stats_hdr
+                + "<tr><td>☆12</td><td><a href='/iidxranking/1/'>Song One (ANOTHER)</a></td>"
+                "<td>2</td><td>30</td><td>120</td><td>150</td><td>10</td><td>50</td><td>100</td>"
+                "<td sort-value='94.5'>94.50%</td><td sort-value='7'>FULLCOMBO</td></tr>"
+                "</tbody></table>",
+                encoding="utf-8",
+            )
+            (ereter_dir / "dpbms_perlevel.htm").write_text(
+                "\ufeff<table><thead><tr><th>★</th><th>Title</th><th>IR</th>"
+                "<th>EC diff</th><th>HC diff</th><th>EC count</th><th>HC count</th></tr></thead><tbody>"
+                "<tr><td>★5</td><td><a href='/bmsranking/9/'>BMS One [DP]</a></td>"
+                "<td><a href='http://example.invalid/?bmsid=9'>IR</a></td>"
+                "<td sort-value='7.654321'>★7.7</td><td sort-value='-'>-</td>"
+                "<td title='75.25%'>90</td><td title='50.0%'>60</td></tr></tbody></table>",
+                encoding="utf-8",
+            )
+
+            (bms_root / "events" / "b1.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"bpm": "120", "total_beats": 4.0, "has_random": False},
+                        "notes": [{"beat_fraction": "0/1", "time_ms": 0.0, "lane": 1, "note_type": "tap"}],
+                        "bpm_changes": [{"beat_fraction": "0/1", "bpm": 120.0}],
+                        "stops": [],
+                        "mines": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (bms_root / "ereter_labeled_manifest.csv").write_text(
+                "status,has_stops,num_mines,has_random,events_path,chart_id,url,title,delta_level,"
+                "gauge_total,ereter_rating_ec,ereter_rating_hc,ereter_count_ec,ereter_count_hc,"
+                "ereter_rate_ec_pct,ereter_rate_hc_pct,ereter_match_method,matched_ereter_title,"
+                "ereter_match_score,ereter_url,table_song_url\n"
+                "ok,false,0,false,events/b1.json,b1,https://example.invalid/b1,BMS One,5,"
+                "400,1.0,2.0,10,5,50.0,25.0,exact,BMS One,1.0,"
+                "https://ereter.net/bmsranking/9/,https://example.invalid/bms_song\n",
+                encoding="utf-8",
+            )
+
+            from iidx_dp.corpus import sha256_file
+
+            info = build_corpus(iidx_root, bms_root, out_dir, ereter_dir=ereter_dir)
+            self.assertEqual(
+                info["sources"]["ereter_html_sha256"]["ratings.htm"],
+                sha256_file(ereter_dir / "ratings.htm"),
+            )
+            self.assertEqual(
+                info["sources"]["dpbms_html_sha256"]["dpbms_perlevel.htm"],
+                sha256_file(ereter_dir / "dpbms_perlevel.htm"),
+            )
+
+            corpus = Corpus.open(out_dir, allow_test=True)
+            df = corpus.table(split=None)
+            iidx_row = df[df["source"] == "iidx_dp"].iloc[0]
+            bms_row = df[df["source"] == "bms_delta"].iloc[0]
+            self.assertEqual(iidx_row["title"], "Song One")
+            self.assertEqual(iidx_row["diftype"], "ANOTHER")
+            self.assertAlmostEqual(float(iidx_row["iidx_rating_ec"]), 9.123456, places=6)
+            self.assertEqual(int(iidx_row["iidx_count_ec"]), 150)
+            self.assertEqual(bms_row["title"], "BMS One")
+            self.assertAlmostEqual(float(bms_row["bms_rating_ec"]), 7.654321, places=6)
+            # Missing HC rating in override HTML preserves manifest value (2.0).
+            self.assertAlmostEqual(float(bms_row["bms_rating_hc"]), 2.0, places=6)
+            self.assertEqual(int(bms_row["bms_count_ec"]), 90)
+            self.assertEqual(int(bms_row["bms_count_hc"]), 60)
+            self.assertAlmostEqual(float(bms_row["bms_rate_ec_pct"]), 75.25, places=6)
+            self.assertAlmostEqual(float(bms_row["bms_rate_hc_pct"]), 50.0, places=6)
+
+            # Fallback path: missing ereter_sources raises FileNotFoundError.
+            with self.assertRaises(FileNotFoundError):
+                build_corpus(iidx_root, bms_root, root / "corpus_missing")
+
+            # Fallback path: omitting ereter_dir uses <iidx-data>/ereter_sources for both IIDX and DPBMS.
+            for p in ereter_dir.iterdir():
+                (iidx_root / "ereter_sources" / p.name).write_bytes(p.read_bytes())
+            fb_info = build_corpus(iidx_root, bms_root, root / "corpus_fallback")
+            self.assertIn("ratings.htm", fb_info["sources"]["ereter_html_sha256"])
+            self.assertIn("dpbms_perlevel.htm", fb_info["sources"]["dpbms_html_sha256"])
 
 
 if __name__ == "__main__":

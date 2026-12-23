@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -46,7 +47,13 @@ from .corpus import (
     sha256_file,
     validate_hold_state,
 )
-from .parse_ereter import parse_ereter_ratings_html, parse_ereter_stats_html
+from .parse_ereter import (
+    _auto_discover,
+    _read_html,
+    parse_ereter_dpbms_html,
+    parse_ereter_ratings_html,
+    parse_ereter_stats_html,
+)
 
 ROWS_PER_BEAT = 48
 ROWS_PER_UNIT = 4 * ROWS_PER_BEAT
@@ -390,6 +397,8 @@ def _blank_row() -> dict:
 
 def _build_iidx_charts(
     iidx_root: Path,
+    *,
+    ereter_dir: Path | None = None,
 ) -> tuple[list[dict], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]], dict]:
     lm = pd.read_csv(iidx_root / "labeled_manifest.csv", keep_default_na=False)
     zasa = pd.read_csv(iidx_root / "zasa_ratings.csv", keep_default_na=False)
@@ -400,15 +409,25 @@ def _build_iidx_charts(
         for r in zasa.to_dict("records")
     }
 
-    ereter_dir = iidx_root / "ereter_sources"
-    ratings_html_path = ereter_dir / "ratings.html"
-    ratings_map = parse_ereter_ratings_html(ratings_html_path.read_text(encoding="utf-8"))
+    resolved_ereter_dir = (ereter_dir if ereter_dir is not None else iidx_root / "ereter_sources").resolve()
+    ratings_html_path, stats_paths, _ = _auto_discover(resolved_ereter_dir)
+    if ratings_html_path is None:
+        raise FileNotFoundError(f"Missing ratings.html/.htm in {resolved_ereter_dir}")
+    missing_levels = [lvl for lvl in (10, 11, 12) if lvl not in stats_paths]
+    if missing_levels:
+        raise FileNotFoundError(
+            f"Missing stats HTML/HTM for levels {missing_levels} in {resolved_ereter_dir}"
+        )
+
+    ratings_html, ratings_digest = _read_html(ratings_html_path)
+    ratings_map = parse_ereter_ratings_html(ratings_html)
     stats_map: dict[str, dict] = {}
-    ereter_hashes = {"ratings.html": sha256_file(ratings_html_path)}
+    ereter_hashes = {ratings_html_path.name: ratings_digest}
     for level in (10, 11, 12):
-        stats_path = ereter_dir / f"stats_{level}.html"
-        ereter_hashes[stats_path.name] = sha256_file(stats_path)
-        for url, rec in parse_ereter_stats_html(stats_path.read_text(encoding="utf-8"), level).items():
+        stats_path = stats_paths[level]
+        stats_html, stats_digest = _read_html(stats_path)
+        ereter_hashes[stats_path.name] = stats_digest
+        for url, rec in parse_ereter_stats_html(stats_html, level).items():
             if url in stats_map:
                 raise ValueError(f"Duplicate Ereter URL across stats HTML pages: {url}")
             stats_map[url] = rec
@@ -477,7 +496,20 @@ def _build_iidx_charts(
 
 def _build_bms_charts(
     bms_root: Path,
+    *,
+    dpbms_path: Path | None = None,
 ) -> tuple[list[dict], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]], dict]:
+    dpbms_map: dict[str, dict] = {}
+    dpbms_hashes: dict[str, str] = {}
+    if dpbms_path is not None:
+        dpbms_html, dpbms_digest = _read_html(dpbms_path)
+        dpbms_hashes[dpbms_path.name] = dpbms_digest
+        for rec in parse_ereter_dpbms_html(dpbms_html):
+            url = rec["ereter_url"]
+            if url in dpbms_map:
+                raise ValueError(f"Duplicate DPBMS URL in {dpbms_path.name}: {url}")
+            dpbms_map[url] = rec
+
     manifest_path = bms_root / "ereter_labeled_manifest.csv"
     bm = pd.read_csv(manifest_path, keep_default_na=False)
     rows: list[dict] = []
@@ -498,6 +530,7 @@ def _build_bms_charts(
         chart_id = str(rec["chart_id"])
         validate_hold_state(lanes, context=chart_id)
 
+        ereter_url = str(rec["ereter_url"]).strip()
         row = _blank_row()
         row.update(
             {
@@ -529,20 +562,35 @@ def _build_bms_charts(
                     str(rec["matched_ereter_title"]),
                 ),
                 "label_match_score": _opt_float(rec["ereter_match_score"]),
-                "ereter_url": str(rec["ereter_url"]).strip(),
+                "ereter_url": ereter_url,
                 "_song_id": chart_id,
                 "_v14_key": f"bms:{chart_id}",
                 "_bms_song_url": str(rec["table_song_url"]),
             }
         )
+        if ereter_url in dpbms_map:
+            override = dpbms_map[ereter_url]
+            for col in (
+                "bms_rating_ec",
+                "bms_rating_hc",
+                "bms_count_ec",
+                "bms_count_hc",
+                "bms_rate_ec_pct",
+                "bms_rate_hc_pct",
+            ):
+                val = override[col]
+                if val is not None and not (isinstance(val, float) and math.isnan(val)):
+                    row[col] = val
         rows.append(row)
         arrays.append((lanes, times_ms, beats, bpm_beats, bpm_values))
 
-    meta = {
+    meta: dict = {
         "bms_charts": len(rows),
         "bms_excluded_non_strict": excluded,
         "bms_manifest_sha256": sha256_file(manifest_path),
     }
+    if dpbms_hashes:
+        meta["dpbms_html_sha256"] = dpbms_hashes
     return rows, arrays, meta
 
 
@@ -572,14 +620,25 @@ def build_corpus(
     out_dir: Path,
     *,
     v14_splits_path: Path | None = None,
+    ereter_dir: Path | None = None,
 ) -> dict:
     """Build and verify a schema_version=1 corpus atomically at out_dir."""
     out_dir = out_dir.resolve()
     if out_dir.exists():
         raise FileExistsError(f"Output directory already exists: {out_dir}")
 
-    iidx_rows, iidx_arrays, iidx_meta = _build_iidx_charts(iidx_root.resolve())
-    bms_rows, bms_arrays, bms_meta = _build_bms_charts(bms_root.resolve())
+    resolved_iidx_root = iidx_root.resolve()
+    resolved_ereter_dir = (
+        ereter_dir.resolve() if ereter_dir is not None else (resolved_iidx_root / "ereter_sources")
+    )
+    dpbms_path = _auto_discover(resolved_ereter_dir)[2]
+
+    iidx_rows, iidx_arrays, iidx_meta = _build_iidx_charts(
+        resolved_iidx_root, ereter_dir=resolved_ereter_dir
+    )
+    bms_rows, bms_arrays, bms_meta = _build_bms_charts(
+        bms_root.resolve(), dpbms_path=dpbms_path
+    )
     rows = iidx_rows + bms_rows
     arrays = iidx_arrays + bms_arrays
 
@@ -676,6 +735,12 @@ def main() -> None:
     parser.add_argument("--iidx-data", type=Path, required=True)
     parser.add_argument("--bms-data", type=Path, required=True)
     parser.add_argument("--v14-splits", type=Path, default=None)
+    parser.add_argument(
+        "--ereter-dir",
+        type=Path,
+        default=None,
+        help="Optional directory with saved Ereter HTML/HTM pages overriding <iidx-data>/ereter_sources.",
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     info = build_corpus(
@@ -683,6 +748,7 @@ def main() -> None:
         args.bms_data,
         args.out,
         v14_splits_path=args.v14_splits,
+        ereter_dir=args.ereter_dir,
     )
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
