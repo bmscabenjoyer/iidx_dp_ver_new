@@ -5,12 +5,15 @@ from __future__ import annotations
 import unittest
 
 import numpy as np
+import pandas as pd
 
 from iidx_dp.eval_retrieval import (
+    _select_stratified_row_positions,
     build_synthetic_triplets,
     encode_explicit_axes,
     evaluate_tier1_synthetic,
     evaluate_tier2_val_proxy,
+    fit_explicit_scalers_from_corpus,
     iter_split_passage_batches,
     weighted_cosine_matrix,
 )
@@ -92,6 +95,36 @@ class TestEvalRetrieval(unittest.TestCase):
     def test_iter_split_passage_batches_rejects_sealed_test_split(self) -> None:
         with self.assertRaises(PermissionError):
             list(iter_split_passage_batches(object(), "test"))
+
+    def test_stratified_row_selection_avoids_level_prefix_bias(self) -> None:
+        # Table sorted by level (10 first, then 11, then 12), mirroring real corpus layout.
+        rows = (
+            [{"source": "iidx_dp", "level": 10, "delta_level": pd.NA} for _ in range(10)]
+            + [{"source": "iidx_dp", "level": 11, "delta_level": pd.NA} for _ in range(10)]
+            + [{"source": "iidx_dp", "level": 12, "delta_level": pd.NA} for _ in range(10)]
+        )
+        table = pd.DataFrame(rows)
+        sel_a = _select_stratified_row_positions(table, sources=("iidx_dp",), max_charts=6, sample_seed=42)
+        sel_b = _select_stratified_row_positions(table, sources=("iidx_dp",), max_charts=6, sample_seed=42)
+        self.assertEqual(sel_a, sel_b)
+        self.assertEqual(len(sel_a), 6)
+        levels = table.iloc[sel_a]["level"].value_counts().to_dict()
+        self.assertEqual(levels, {10: 2, 11: 2, 12: 2})
+
+        # Uncapped selection returns all eligible rows in original order.
+        sel_all = _select_stratified_row_positions(table, sources=("iidx_dp",), max_charts=None, sample_seed=42)
+        self.assertEqual(sel_all, list(range(30)))
+
+        # Capped smaller than number of strata still returns exact requested count deterministically.
+        sel_small = _select_stratified_row_positions(table, sources=("iidx_dp",), max_charts=2, sample_seed=42)
+        self.assertEqual(len(sel_small), 2)
+        self.assertEqual(len(set(table.iloc[sel_small]["level"].tolist())), 2)
+
+    def test_fit_explicit_scalers_from_corpus_enforces_train_only(self) -> None:
+        with self.assertRaises(ValueError):
+            fit_explicit_scalers_from_corpus(object(), split="val")
+        with self.assertRaises(PermissionError):
+            fit_explicit_scalers_from_corpus(object(), split="test")
 
     def test_tier2_mirror_subset_is_evenly_spaced_non_prefix(self) -> None:
         n = 5

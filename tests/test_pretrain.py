@@ -302,12 +302,12 @@ class TestPretrain(unittest.TestCase):
 
             corpus = Corpus.open(root, allow_test=False)
             cal_path = Path(tmp) / "axis_calibrator.npz"
+            # Verify default scaler_max_charts=None fits on all train charts without truncation.
             report = self.pretrain.run_retrieval_evaluation(
                 self.model,
                 corpus,
                 device=torch.device("cpu"),
                 eval_batch_size=8,
-                scaler_max_charts=10,
                 sources=("iidx_dp",),
                 calibrator_out_path=cal_path,
             )

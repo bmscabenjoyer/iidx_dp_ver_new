@@ -479,6 +479,93 @@ def evaluate_tier1_synthetic(
     return results
 
 
+def _optional_int(val: object) -> int | None:
+    """Convert a scalar table value to `int`, returning `None` for NA/NaN/empty."""
+    if val is None:
+        return None
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return None if np.isnan(val) else int(val)
+    text = str(val).strip()
+    if text in ("", "<NA>", "nan", "None"):
+        return None
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stratum_key(row) -> tuple[str, int | None]:
+    """Build a `(source, level_or_delta)` key for level-stratified chart sampling."""
+    src = str(row["source"])
+    lvl = _optional_int(row["level"]) if "level" in row.index else None
+    if lvl is not None:
+        return (src, lvl)
+    dlvl = _optional_int(row["delta_level"]) if "delta_level" in row.index else None
+    return (src, dlvl)
+
+
+def _select_stratified_row_positions(
+    table,
+    *,
+    sources: tuple[str, ...] | None,
+    max_charts: int | None,
+    sample_seed: int,
+) -> list[int]:
+    """Select eligible table row positions; stratify by `(source, level)` when capped."""
+    eligible = [
+        row_pos
+        for row_pos in range(len(table))
+        if sources is None or str(table.iloc[row_pos]["source"]) in sources
+    ]
+    if max_charts is None or max_charts >= len(eligible):
+        return eligible
+    if max_charts <= 0:
+        return []
+
+    strata: dict[tuple[str, int | None], list[int]] = {}
+    for row_pos in eligible:
+        key = _stratum_key(table.iloc[row_pos])
+        strata.setdefault(key, []).append(row_pos)
+
+    rng = np.random.default_rng(sample_seed)
+    ordered_keys = sorted(strata.keys(), key=lambda k: (k[0], -1 if k[1] is None else k[1]))
+    shuffled = {
+        k: [strata[k][i] for i in rng.permutation(len(strata[k])).tolist()]
+        for k in ordered_keys
+    }
+
+    if max_charts < len(ordered_keys):
+        # Fewer charts requested than strata: pick 1 from a seeded permutation of strata.
+        chosen_strata = [ordered_keys[i] for i in rng.permutation(len(ordered_keys))[:max_charts].tolist()]
+        return sorted(shuffled[k][0] for k in chosen_strata)
+
+    # Proportional largest-remainder allocation with a floor of 1 per non-empty stratum.
+    total = len(eligible)
+    raw_alloc = {k: max_charts * len(strata[k]) / float(total) for k in ordered_keys}
+    counts = {k: min(len(strata[k]), max(1, int(raw_alloc[k]))) for k in ordered_keys}
+    assigned = sum(counts.values())
+
+    while assigned > max_charts:
+        reducible = [k for k in ordered_keys if counts[k] > 1]
+        reducible.sort(key=lambda k: (raw_alloc[k] - counts[k], -len(strata[k])))
+        counts[reducible[0]] -= 1
+        assigned -= 1
+
+    while assigned < max_charts:
+        expandable = [k for k in ordered_keys if counts[k] < len(strata[k])]
+        expandable.sort(key=lambda k: (raw_alloc[k] - counts[k], len(strata[k])), reverse=True)
+        counts[expandable[0]] += 1
+        assigned += 1
+
+    selected: list[int] = []
+    for k in ordered_keys:
+        selected.extend(shuffled[k][: counts[k]])
+    selected.sort()
+    return selected
+
+
 def iter_split_passage_batches(
     corpus: Corpus,
     split: str,
@@ -489,22 +576,29 @@ def iter_split_passage_batches(
     min_events: int = 8,
     max_charts: int | None = None,
     batch_size: int = 64,
+    sample_seed: int = 42,
 ):
-    """Yield `(batch_specs, batch_samples)` lazily so full-split eval stays low-memory."""
+    """Yield `(batch_specs, batch_samples)` lazily so full-split eval stays low-memory.
+
+    When `max_charts` is set below the eligible chart count, selects a deterministic
+    `(source, level)`-stratified sample using `sample_seed` rather than table-prefix order.
+    """
     if split == "test":
         raise PermissionError("iter_split_passage_batches never runs on the sealed test split")
     table = corpus.table(split)
     indices = corpus.chart_indices(split)
+    selected_rows = _select_stratified_row_positions(
+        table,
+        sources=sources,
+        max_charts=max_charts,
+        sample_seed=sample_seed,
+    )
     buf_specs: list[PassageSpec] = []
     buf_samples: list[TimeGridSample] = []
 
-    kept = 0
-    for row_pos, chart_idx in enumerate(indices.tolist()):
+    for row_pos in selected_rows:
+        chart_idx = int(indices[row_pos])
         src = str(table.iloc[row_pos]["source"])
-        if sources is not None and src not in sources:
-            continue
-        if max_charts is not None and kept >= max_charts:
-            break
         ev = corpus.events(chart_idx)
         p_specs = extract_bar_passages(
             ev,
@@ -520,7 +614,6 @@ def iter_split_passage_batches(
             if len(buf_specs) >= batch_size:
                 yield buf_specs, buf_samples
                 buf_specs, buf_samples = [], []
-        kept += 1
 
     if buf_specs:
         yield buf_specs, buf_samples
@@ -535,6 +628,7 @@ def extract_split_passages(
     stride_bars: int = 4,
     min_events: int = 8,
     max_charts: int | None = None,
+    sample_seed: int = 42,
 ) -> tuple[list[PassageSpec], list[TimeGridSample]]:
     """Extract and rasterize bar-aligned passages from a non-test split."""
     specs: list[PassageSpec] = []
@@ -548,6 +642,7 @@ def extract_split_passages(
         min_events=min_events,
         max_charts=max_charts,
         batch_size=128,
+        sample_seed=sample_seed,
     ):
         specs.extend(b_specs)
         samples.extend(b_samples)
@@ -575,8 +670,13 @@ def fit_explicit_scalers_from_corpus(
     sources: tuple[str, ...] | None = ("iidx_dp",),
     stride_bars: int = 4,
     max_charts: int | None = None,
+    sample_seed: int = 42,
 ) -> tuple[DescriptorScaler, DescriptorScaler]:
-    """Fit 1H and 2H DescriptorScalers by streaming passages without retaining grids."""
+    """Fit 1H and 2H DescriptorScalers strictly on `train` passages without retaining grids."""
+    if split == "test":
+        raise PermissionError("fit_explicit_scalers_from_corpus never runs on the sealed test split")
+    if split != "train":
+        raise ValueError(f"Explicit scalers must be fitted on split='train', got {split!r}")
     h1_vecs: list[np.ndarray] = []
     h2_vecs: list[np.ndarray] = []
     for _, b_samples in iter_split_passage_batches(
@@ -586,6 +686,7 @@ def fit_explicit_scalers_from_corpus(
         stride_bars=stride_bars,
         max_charts=max_charts,
         batch_size=64,
+        sample_seed=sample_seed,
     ):
         for s in b_samples:
             d1, d2, d2h = hand_and_two_hand_descriptors(s)

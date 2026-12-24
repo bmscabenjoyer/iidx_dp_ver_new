@@ -330,11 +330,16 @@ def fit_retrieval_calibrators_from_corpus(
     *,
     device: torch.device,
     sources: tuple[str, ...] | None = None,
-    max_charts: int | None = 200,
+    max_charts: int | None = None,
     batch_size: int = 64,
     stride_bars: int = 4,
+    sample_seed: int = 42,
 ) -> tuple[DescriptorScaler, DescriptorScaler, AxisCenterCalibrator]:
-    """Fit explicit z-score scalers and learned mean-centering on `train` passages in one pass."""
+    """Fit explicit z-score scalers and learned mean-centering on `train` passages in one pass.
+
+    Defaults to `max_charts=None` (full `train` split). When `max_charts` is capped,
+    charts are drawn via deterministic `(source, level)`-stratified sampling.
+    """
     chunks: dict[str, dict[str, list[np.ndarray]]] = {"one_hand": {}, "two_hand": {}}
     for _, b_samples in iter_split_passage_batches(
         corpus,
@@ -343,6 +348,7 @@ def fit_retrieval_calibrators_from_corpus(
         stride_bars=stride_bars,
         max_charts=max_charts,
         batch_size=batch_size,
+        sample_seed=sample_seed,
     ):
         raw = encode_passages_raw_axes(
             model,
@@ -374,7 +380,8 @@ def run_retrieval_evaluation(
     *,
     device: torch.device,
     eval_batch_size: int = 64,
-    scaler_max_charts: int = 200,
+    scaler_max_charts: int | None = None,
+    scaler_sample_seed: int = 42,
     val_max_charts: int | None = None,
     sources: tuple[str, ...] = ("iidx_dp",),
     calibrator_out_path: str | Path | None = None,
@@ -388,6 +395,7 @@ def run_retrieval_evaluation(
         sources=scaler_sources,
         max_charts=scaler_max_charts,
         batch_size=eval_batch_size,
+        sample_seed=scaler_sample_seed,
     )
     if calibrator_out_path is not None:
         calibrator.save(calibrator_out_path)
