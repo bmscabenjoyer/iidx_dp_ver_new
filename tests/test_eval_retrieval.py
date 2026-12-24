@@ -9,6 +9,7 @@ import pandas as pd
 
 from iidx_dp.eval_retrieval import (
     _select_stratified_row_positions,
+    _tempo_controlled_same_chart_metrics,
     build_synthetic_triplets,
     encode_explicit_axes,
     evaluate_tier1_synthetic,
@@ -75,6 +76,8 @@ class TestEvalRetrieval(unittest.TestCase):
         for src in ("iidx_dp", "bms_delta"):
             self.assertIn("combined", report[src]["two_hand"])
             self.assertIn("explicit", report[src]["two_hand"])
+            self.assertIn("tempo_density", report[src]["two_hand"])
+            self.assertIn("tempo_density", report[src]["one_hand"])
             self.assertAlmostEqual(report[src]["two_hand"]["combined"]["mirror_mean_cos"], 1.0, places=5)
 
         # Direct weighted cosine math check.
@@ -125,6 +128,55 @@ class TestEvalRetrieval(unittest.TestCase):
             fit_explicit_scalers_from_corpus(object(), split="val")
         with self.assertRaises(PermissionError):
             fit_explicit_scalers_from_corpus(object(), split="test")
+
+    def test_tier2_metrics_song_aware_negatives_overlap_tempo_and_ties(self) -> None:
+        # 5 passages:
+        #   0: song_A chart A1 [0, 8)  vec=(1, 0)        bpm=0.0  (query)
+        #   1: song_A chart A1 [4, 12) vec=(1, 0)        bpm=0.0  (overlaps 0 -> excluded as pos)
+        #   2: song_A chart A1 [8, 16) vec=(0.8, 0.6)    bpm=0.0  (non-overlapping pos, sim=0.8)
+        #   3: song_A chart A2 [0, 8)  vec=(0.99, 0.14)  bpm=0.0  (same-song sibling, sim=0.99 > 0.8)
+        #   4: song_B chart B1 [0, 8)  vec=(0.8, -0.6)   bpm=0.0  (different song, tied at sim=0.8)
+        #   5: song_C chart C1 [0, 8)  vec=(1.0, 0.0)    bpm=0.25 (outside |Δlog BPM|<=0.10 window)
+        specs = [
+            PassageSpec("A1", 0, "iidx_dp", 0.0, 8.0, 0.0, 1.0, 0, 8, 8, song_group_id="song_A"),
+            PassageSpec("A1", 0, "iidx_dp", 4.0, 12.0, 0.5, 1.5, 0, 8, 8, song_group_id="song_A"),
+            PassageSpec("A1", 0, "iidx_dp", 8.0, 16.0, 1.0, 2.0, 0, 8, 8, song_group_id="song_A"),
+            PassageSpec("A2", 1, "iidx_dp", 0.0, 8.0, 0.0, 1.0, 0, 8, 8, song_group_id="song_A"),
+            PassageSpec("B1", 2, "iidx_dp", 0.0, 8.0, 0.0, 1.0, 0, 8, 8, song_group_id="song_B"),
+            PassageSpec("C1", 3, "iidx_dp", 0.0, 8.0, 0.0, 1.0, 0, 8, 8, song_group_id="song_C"),
+        ]
+        bpms = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.25], dtype=np.float64)
+        vecs = np.array(
+            [
+                [1.0, 0.0],
+                [1.0, 0.0],
+                [0.8, 0.6],
+                [0.99, 0.14106736],
+                [0.8, -0.6],
+                [1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        # Only passages 0 and 2 have a non-overlapping same-chart positive (each other, sim=0.8).
+        # For query 0: B1 ties at 0.8 -> conservative rank=2 (excluding sibling A2); with A2 -> rank=3.
+        # For query 2: sim(2,0)=0.8, sim(2,B1)=0.28 < 0.8 -> rank=1 (excluding sibling A2);
+        #   sim(2,A2)=0.8766 > 0.8 -> with A2 -> rank=2.
+        # Average over 2 queries:
+        #   recall@1 = 0.5, recall@5 = 1.0, mrr = (0.5 + 1.0)/2 = 0.75,
+        #   mrr_incl_siblings = (1/3 + 1/2)/2 = 0.4167, n_queries_with_sibling = 2.
+        m = _tempo_controlled_same_chart_metrics(specs, bpms, {"local_cnn": vecs}, {"local_cnn": 1.0})
+        self.assertEqual(m["n_queries"], 2)
+        self.assertEqual(m["n_queries_with_sibling"], 2)
+        self.assertAlmostEqual(m["recall@1"], 0.5, places=4)
+        self.assertAlmostEqual(m["recall@5"], 1.0, places=4)
+        self.assertAlmostEqual(m["mrr"], 0.75, places=4)
+        self.assertAlmostEqual(m["mrr_incl_siblings"], 0.4167, places=4)
+
+        # Missing positive-weight axis must raise ValueError instead of silently renormalizing.
+        with self.assertRaises(ValueError):
+            _tempo_controlled_same_chart_metrics(
+                specs, bpms, {"local_cnn": vecs}, {"local_cnn": 0.5, "context_tr": 0.5}
+            )
 
     def test_tier2_mirror_subset_is_evenly_spaced_non_prefix(self) -> None:
         n = 5

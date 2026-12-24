@@ -4,8 +4,10 @@ Strictly separates evidence types:
   - Tier 1 (synthetic): Tempo-controlled motif & invariance triplets on synthetic
     4-bar passages.
   - Tier 2 (val proxy): Same-chart non-overlapping passage retrieval against
-    tempo-matched decoys (+-10% BPM) and mirror consistency on the `val` split,
-    reported separately for `iidx_dp` and `bms_delta`.
+    tempo-matched different-song decoys (`|Δlog BPM| <= 0.10`, roughly `-9.5% / +10.5%`
+    BPM, excluding same-song siblings from negatives) plus a 2-feature BPM+density
+    baseline and mirror consistency on the `val` split, reported separately for
+    `iidx_dp` and `bms_delta`.
 
 Always evaluates each similarity axis independently (`local_cnn`, `context_tr`,
 `explicit`) alongside weighted combinations, and never touches the sealed `test`
@@ -31,6 +33,8 @@ from iidx_dp.corpus import (
     time_at_beat,
 )
 from iidx_dp.descriptors import (
+    HAND_DESCRIPTOR_NAMES,
+    TWO_HAND_DESCRIPTOR_NAMES,
     DescriptorScaler,
     hand_and_two_hand_descriptors,
     l2_normalize,
@@ -596,14 +600,18 @@ def iter_split_passage_batches(
     buf_specs: list[PassageSpec] = []
     buf_samples: list[TimeGridSample] = []
 
+    has_song_group = "song_group_id" in table.columns
     for row_pos in selected_rows:
         chart_idx = int(indices[row_pos])
-        src = str(table.iloc[row_pos]["source"])
+        row = table.iloc[row_pos]
+        src = str(row["source"])
+        sgid = str(row["song_group_id"]) if has_song_group else ""
         ev = corpus.events(chart_idx)
         p_specs = extract_bar_passages(
             ev,
             chart_idx=chart_idx,
             source=src,
+            song_group_id=sgid,
             bars=bars,
             stride_bars=stride_bars,
             min_events=min_events,
@@ -718,52 +726,84 @@ def encode_explicit_axes(
     }
 
 
-def _tempo_controlled_same_chart_metrics(
+_H1_TEMPO_DENS_IDX: tuple[int, int, int] = (
+    HAND_DESCRIPTOR_NAMES.index("mean_log_bpm"),
+    HAND_DESCRIPTOR_NAMES.index("onset_nps_log"),
+    HAND_DESCRIPTOR_NAMES.index("peak_1s_nps_log"),
+)
+_H2_TEMPO_DENS_IDX: tuple[int, int, int] = (
+    TWO_HAND_DESCRIPTOR_NAMES.index("mean_mean_log_bpm"),
+    TWO_HAND_DESCRIPTOR_NAMES.index("mean_onset_nps_log"),
+    TWO_HAND_DESCRIPTOR_NAMES.index("mean_peak_1s_nps_log"),
+)
+
+
+def _extract_tempo_density_features(samples: list[TimeGridSample]) -> dict[str, np.ndarray]:
+    """Extract 3-value `(mean_log_bpm, onset_nps_log, peak_1s_nps_log)` baseline features."""
+    f1 = np.empty((len(samples), 3), dtype=np.float32)
+    f2 = np.empty((len(samples), 3), dtype=np.float32)
+    for i, s in enumerate(samples):
+        d1, _, d2h = hand_and_two_hand_descriptors(s)
+        f1[i] = d1[list(_H1_TEMPO_DENS_IDX)]
+        f2[i] = d2h[list(_H2_TEMPO_DENS_IDX)]
+    return {"one_hand": f1, "two_hand": f2}
+
+
+def _score_same_chart_retrieval_rows(
     specs: list[PassageSpec],
     mean_log_bpm: np.ndarray,
-    axes: dict[str, np.ndarray],
-    weights: dict[str, float],
+    sim_block_fn: Callable[[int, int], np.ndarray],
     *,
     bpm_log_tol: float = 0.10,
-    min_beat_gap: float = 16.0,
     chunk_size: int = 256,
 ) -> dict[str, float | int]:
-    """Measure retrieval of non-overlapping same-chart passages among +-10% BPM decoys.
+    """Evaluate tempo-controlled same-chart retrieval excluding same-song sibling negatives.
 
-    Computes exact first-positive rank in O(N) per query using chunked float32 matmuls,
-    avoiding O(N^2) RAM and sorting overhead.
+    Window `|Δlog BPM| <= 0.10` corresponds to roughly `-9.5% / +10.5%` BPM.
+    Non-overlap is determined strictly from passage `[start_beat, end_beat)` intervals so
+    arbitrary passage lengths are handled without hardcoded beat gaps.
+    Same-song sibling charts (`song_group_id` matches, `chart_id` differs) are excluded from
+    the primary negative pool; `mrr_incl_siblings` and `n_queries_with_sibling` are also
+    reported for transparency.
     """
     n = len(specs)
     if n < 2:
-        return {"n_queries": 0, "recall@1": 0.0, "recall@5": 0.0, "mrr": 0.0}
+        return {
+            "n_queries": 0,
+            "recall@1": 0.0,
+            "recall@5": 0.0,
+            "mrr": 0.0,
+            "mrr_incl_siblings": 0.0,
+            "n_queries_with_sibling": 0,
+        }
 
     chart_ids = np.array([p.chart_id for p in specs])
+    song_groups = np.array([p.song_group_id for p in specs])
     start_beats = np.array([p.start_beat for p in specs], dtype=np.float64)
-    norm_axes = {a: l2_normalize(axes[a]) for a in weights if weights[a] > 0 and a in axes}
-    total_w = sum(float(weights[a]) for a in norm_axes)
-    if not norm_axes or total_w <= 0.0:
-        raise ValueError("No valid axes for retrieval metrics")
+    end_beats = np.array([p.end_beat for p in specs], dtype=np.float64)
 
     r1_hits = 0
     r5_hits = 0
     rr_sum = 0.0
+    rr_all_sum = 0.0
     n_queries = 0
+    n_with_sibling = 0
 
     for lo in range(0, n, chunk_size):
         hi = min(n, lo + chunk_size)
-        sim_block: np.ndarray | None = None
-        for a, mat in norm_axes.items():
-            part = (mat[lo:hi] @ mat.T) * (float(weights[a]) / total_w)
-            sim_block = part if sim_block is None else (sim_block + part)
-        assert sim_block is not None
+        sim_block = sim_block_fn(lo, hi)
 
         for offset in range(hi - lo):
             i = lo + offset
             tempo_ok = np.abs(mean_log_bpm - mean_log_bpm[i]) <= bpm_log_tol
             same_chart = chart_ids == chart_ids[i]
-            non_overlap = np.abs(start_beats - start_beats[i]) >= min_beat_gap
+            if song_groups[i]:
+                same_song = same_chart | (song_groups == song_groups[i])
+            else:
+                same_song = same_chart
+            non_overlap = (start_beats >= end_beats[i]) | (end_beats <= start_beats[i])
             pos_mask = tempo_ok & same_chart & non_overlap
-            neg_mask = tempo_ok & (~same_chart)
+            neg_mask = tempo_ok & (~same_song)
             if not pos_mask.any() or not neg_mask.any():
                 continue
 
@@ -775,16 +815,99 @@ def _tempo_controlled_same_chart_metrics(
             r1_hits += int(first_pos == 1)
             r5_hits += int(first_pos <= 5)
             rr_sum += 1.0 / first_pos
+
+            neg_all_mask = tempo_ok & (~same_chart)
+            n_neg_all_ahead = int((row_sims[neg_all_mask] >= best_pos).sum())
+            rr_all_sum += 1.0 / (1 + n_neg_all_ahead)
+            if (tempo_ok & same_song & (~same_chart)).any():
+                n_with_sibling += 1
             n_queries += 1
 
     if n_queries == 0:
-        return {"n_queries": 0, "recall@1": 0.0, "recall@5": 0.0, "mrr": 0.0}
+        return {
+            "n_queries": 0,
+            "recall@1": 0.0,
+            "recall@5": 0.0,
+            "mrr": 0.0,
+            "mrr_incl_siblings": 0.0,
+            "n_queries_with_sibling": 0,
+        }
     return {
         "n_queries": n_queries,
         "recall@1": round(r1_hits / n_queries, 4),
         "recall@5": round(r5_hits / n_queries, 4),
         "mrr": round(rr_sum / n_queries, 4),
+        "mrr_incl_siblings": round(rr_all_sum / n_queries, 4),
+        "n_queries_with_sibling": n_with_sibling,
     }
+
+
+def _tempo_controlled_same_chart_metrics(
+    specs: list[PassageSpec],
+    mean_log_bpm: np.ndarray,
+    axes: dict[str, np.ndarray],
+    weights: dict[str, float],
+    *,
+    bpm_log_tol: float = 0.10,
+    chunk_size: int = 256,
+) -> dict[str, float | int]:
+    """Measure retrieval of non-overlapping same-chart passages among tempo-matched decoys.
+
+    Computes exact first-positive rank in O(N) per query using chunked float32 matmuls,
+    avoiding O(N^2) RAM and sorting overhead. Raises ValueError if any positive-weight
+    axis is missing from `axes`.
+    """
+    missing = sorted(a for a, w in weights.items() if w > 0.0 and a not in axes)
+    if missing:
+        raise ValueError(f"Positive-weight axes missing from retrieval axes: {missing}")
+    norm_axes = {a: l2_normalize(axes[a]) for a, w in weights.items() if w > 0.0}
+    total_w = sum(float(weights[a]) for a in norm_axes)
+    if not norm_axes or total_w <= 0.0:
+        raise ValueError("No valid axes for retrieval metrics")
+
+    def sim_block_fn(lo: int, hi: int) -> np.ndarray:
+        sim_block: np.ndarray | None = None
+        for a, mat in norm_axes.items():
+            part = (mat[lo:hi] @ mat.T) * (float(weights[a]) / total_w)
+            sim_block = part if sim_block is None else (sim_block + part)
+        assert sim_block is not None
+        return sim_block
+
+    return _score_same_chart_retrieval_rows(
+        specs,
+        mean_log_bpm,
+        sim_block_fn,
+        bpm_log_tol=bpm_log_tol,
+        chunk_size=chunk_size,
+    )
+
+
+def _tempo_density_baseline_metrics(
+    specs: list[PassageSpec],
+    mean_log_bpm: np.ndarray,
+    tempo_density_feats: np.ndarray,
+    *,
+    bpm_log_tol: float = 0.10,
+    chunk_size: int = 256,
+) -> dict[str, float | int]:
+    """Untuned 2-feature BPM + density control baseline: `-10*|Δlog BPM| - ||Δdensity||`."""
+    f = np.asarray(tempo_density_feats, dtype=np.float32)
+    bpm_col = f[:, 0:1]
+    dens = f[:, 1:3]
+
+    def sim_block_fn(lo: int, hi: int) -> np.ndarray:
+        d_bpm = np.abs(bpm_col[lo:hi] - bpm_col.T)
+        diff_d = dens[lo:hi, None, :] - dens[None, :, :]
+        d_dens = np.sqrt(np.sum(diff_d * diff_d, axis=-1))
+        return (-10.0 * d_bpm - d_dens).astype(np.float32)
+
+    return _score_same_chart_retrieval_rows(
+        specs,
+        mean_log_bpm,
+        sim_block_fn,
+        bpm_log_tol=bpm_log_tol,
+        chunk_size=chunk_size,
+    )
 
 
 def _evaluate_tier2_from_encoded(
@@ -795,6 +918,7 @@ def _evaluate_tier2_from_encoded(
     *,
     weights: dict[str, float] | None = None,
     mirror_positions_by_source: dict[str, list[int]] | None = None,
+    tempo_density_all: dict[str, np.ndarray] | None = None,
 ) -> dict[str, dict]:
     w = weights or DEFAULT_AXIS_WEIGHTS
     by_source: dict[str, list[int]] = {}
@@ -820,6 +944,10 @@ def _evaluate_tier2_from_encoded(
                 eval_configs.append(("combined", active_w))
 
             mode_report: dict[str, dict] = {}
+            if tempo_density_all is not None and mode in tempo_density_all:
+                mode_report["tempo_density"] = _tempo_density_baseline_metrics(
+                    sub_specs, sub_bpm, tempo_density_all[mode][idx_list]
+                )
             for label, cfg_w in eval_configs:
                 metrics = _tempo_controlled_same_chart_metrics(sub_specs, sub_bpm, sub_axes, cfg_w)
                 if mode == "two_hand":
@@ -866,6 +994,7 @@ def evaluate_tier2_val_proxy(
     """Evaluate Tier 2 proxy retrieval metrics on pre-rasterized `val` passages."""
     encoded_all = encode_samples_fn(samples)
     mean_log_bpm = np.array([float(s.rhythm[:, 0].mean()) for s in samples], dtype=np.float64)
+    tempo_density_all = _extract_tempo_density_features(samples)
 
     by_source: dict[str, list[int]] = {}
     for i, p in enumerate(specs):
@@ -886,6 +1015,7 @@ def evaluate_tier2_val_proxy(
         mirror_by_source,
         weights=weights,
         mirror_positions_by_source=mirror_positions_by_source,
+        tempo_density_all=tempo_density_all,
     )
 
 
@@ -903,6 +1033,7 @@ def evaluate_tier2_val_corpus(
     specs: list[PassageSpec] = []
     bpms: list[float] = []
     accum: dict[str, dict[str, list[np.ndarray]]] = {"one_hand": {}, "two_hand": {}}
+    td_accum: dict[str, list[np.ndarray]] = {"one_hand": [], "two_hand": []}
     source_counts: dict[str, int] = {}
 
     for b_specs, b_samples in iter_split_passage_batches(
@@ -916,6 +1047,9 @@ def evaluate_tier2_val_corpus(
         for mode in ("one_hand", "two_hand"):
             for axis, arr in enc.get(mode, {}).items():
                 accum[mode].setdefault(axis, []).append(arr)
+        td = _extract_tempo_density_features(b_samples)
+        for mode in ("one_hand", "two_hand"):
+            td_accum[mode].append(td[mode])
         for p, s in zip(b_specs, b_samples):
             specs.append(p)
             bpms.append(float(s.rhythm[:, 0].mean()))
@@ -949,6 +1083,11 @@ def evaluate_tier2_val_corpus(
         mode: {axis: np.concatenate(parts, axis=0) for axis, parts in axes.items()}
         for mode, axes in accum.items()
     }
+    tempo_density_all = {
+        mode: np.concatenate(parts, axis=0)
+        for mode, parts in td_accum.items()
+        if parts
+    }
     mirror_by_source: dict[str, dict[str, dict[str, np.ndarray]]] = {}
     for source, m_samples in mirror_buf.items():
         if not m_samples:
@@ -971,4 +1110,5 @@ def evaluate_tier2_val_corpus(
         mirror_by_source,
         weights=weights,
         mirror_positions_by_source=mirror_positions_by_source,
+        tempo_density_all=tempo_density_all,
     )

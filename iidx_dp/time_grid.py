@@ -110,6 +110,7 @@ class PassageSpec:
     start_event_idx: int
     end_event_idx: int
     n_active_events: int
+    song_group_id: str = ""
 
 
 def _bpm_segments(
@@ -334,6 +335,7 @@ def extract_bar_passages(
     *,
     chart_idx: int = -1,
     source: str = "",
+    song_group_id: str = "",
     bars: int = PASSAGE_BARS,
     stride_bars: int = 2,
     min_events: int = 8,
@@ -378,6 +380,7 @@ def extract_bar_passages(
                     start_event_idx=lo,
                     end_event_idx=hi,
                     n_active_events=n_active,
+                    song_group_id=song_group_id,
                 )
             )
         start_beat += step_beats
