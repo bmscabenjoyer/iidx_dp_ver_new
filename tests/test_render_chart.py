@@ -181,6 +181,37 @@ class TestRenderChart(unittest.TestCase):
             self.assertEqual(summary["wins_a"], expected_a)
             self.assertEqual(summary["wins_b"], 2 - expected_a)
 
+    def test_mirror_and_highlight_side_rendering(self) -> None:
+        # Single tap on 1P scratch (col 0) and 1P key 1 (col 1) only.
+        beats = np.array([0.0, 2.0], dtype=np.float64)
+        lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 0] = TAP  # 1P scratch -> mirrors to 2P scratch (col 15)
+        lanes[1, 1] = TAP  # 1P key 1   -> mirrors to 2P key 7 (col 14)
+        bpm_b = np.array([0.0], dtype=np.float64)
+        bpm_v = np.array([150.0], dtype=np.float64)
+        ev0 = ChartEvents("c_m", lanes, np.zeros(2), beats, bpm_b, bpm_v, np.zeros(RAW_DP_LANES, dtype=np.uint8))
+        times = np.array([time_at_beat(ev0, float(b)) for b in beats], dtype=np.float64)
+        ev = ChartEvents("c_m", lanes, times, beats, bpm_b, bpm_v, ev0.active_at_start)
+
+        svg_orig = render_passage_svg(ev, 0.0, 4.0, title="SECRET", blind=True, mirror=False)
+        svg_mirr = render_passage_svg(ev, 0.0, 4.0, title="SECRET", blind=True, mirror=True)
+        self.assertNotIn("SECRET", svg_mirr)
+        self.assertIn('data-mirrored="false"', svg_orig)
+        self.assertIn('data-mirrored="true"', svg_mirr)
+        self.assertIn("| MIRROR", svg_mirr)
+
+        # Original 1P scratch sits at x=34+1=35.0; mirrored 2P scratch sits at x=272+1=273.0.
+        self.assertIn('x="35.0"', svg_orig)
+        self.assertNotIn('x="273.0"', svg_orig)
+        self.assertIn('x="273.0"', svg_mirr)
+        self.assertNotIn('x="35.0"', svg_mirr)
+
+        # Highlighting 2P dims notes coming from 1P (source side 0).
+        svg_dim = render_passage_svg(ev, 0.0, 4.0, blind=True, highlight_side=1)
+        self.assertIn('fill-opacity="0.25"', svg_dim)
+        with self.assertRaises(ValueError):
+            render_passage_svg(ev, 0.0, 4.0, highlight_side=2)
+
 
 if __name__ == "__main__":
     unittest.main()

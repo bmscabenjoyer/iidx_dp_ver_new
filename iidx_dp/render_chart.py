@@ -106,10 +106,19 @@ def render_passage_svg(
     title: str = "",
     blind: bool = True,
     px_per_beat: float = 28.0,
+    mirror: bool = False,
+    highlight_side: int | None = None,
 ) -> str:
-    """Render `[start_beat, end_beat)` of `ev` as a self-contained SVG string."""
+    """Render `[start_beat, end_beat)` of `ev` as a self-contained SVG string.
+
+    When `mirror=True`, swaps 1P<->2P in raw DP coordinates (`col -> 15 - col`),
+    matching canonical hand mirroring as a visual aid without altering chart data.
+    When `highlight_side` is `0` (1P) or `1` (2P), the opposite side is dimmed.
+    """
     if end_beat <= start_beat:
         raise ValueError("end_beat must be > start_beat")
+    if highlight_side not in (None, 0, 1):
+        raise ValueError(f"highlight_side must be None, 0, or 1, got {highlight_side!r}")
 
     start_ms = time_at_beat(ev, start_beat)
     end_ms = time_at_beat(ev, end_beat)
@@ -142,25 +151,32 @@ def render_passage_svg(
             bpm_sequence.append(sv)
     bpm_label = "BPM " + "→".join(_format_bpm(v) for v in bpm_sequence)
     header = f"{bpm_label} | {dur_sec:.2f}s"
+    if mirror:
+        header = f"{header} | MIRROR"
     if title and not blind:
         header = f"{title} ({header})"
 
+    mirror_attr = ' data-mirrored="true"' if mirror else ' data-mirrored="false"'
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.0f}" height="{total_h:.0f}" '
-        f'viewBox="0 0 {total_w:.0f} {total_h:.0f}" style="background:#0f172a;border-radius:6px;'
-        f'font-family:monospace">',
+        f'viewBox="0 0 {total_w:.0f} {total_h:.0f}"{mirror_attr} '
+        f'style="background:#0f172a;border-radius:6px;font-family:monospace">',
         f'<text x="10" y="20" fill="#e2e8f0" font-size="11" font-weight="bold">{html.escape(header)}</text>',
     ]
 
     # Lane backgrounds.
-    for col in range(RAW_DP_LANES):
-        lx, lw = _lane_x_and_width(col, pad_x=pad_x)
-        bg = "#1e1b2e" if col in (0, 15) else ("#1e293b" if _lane_kind(col) == "white" else "#162032")
+    for draw_col in range(RAW_DP_LANES):
+        lx, lw = _lane_x_and_width(draw_col, pad_x=pad_x)
+        src_col = (RAW_DP_LANES - 1 - draw_col) if mirror else draw_col
+        src_side = 0 if src_col < 8 else 1
+        dimmed = highlight_side is not None and src_side != highlight_side
+        bg = "#1e1b2e" if draw_col in (0, 15) else ("#1e293b" if _lane_kind(draw_col) == "white" else "#162032")
+        bg_opacity = ' fill-opacity="0.45"' if dimmed else ""
         parts.append(
             f'<rect x="{lx:.1f}" y="{pad_top:.1f}" width="{lw:.1f}" height="{body_h:.1f}" '
-            f'fill="{bg}" stroke="#334155" stroke-width="0.6"/>'
+            f'fill="{bg}"{bg_opacity} stroke="#334155" stroke-width="0.6"/>'
         )
-        lbl = "S" if col in (0, 15) else str(col if col <= 7 else col - 7)
+        lbl = "S" if draw_col in (0, 15) else str(draw_col if draw_col <= 7 else draw_col - 7)
         parts.append(
             f'<text x="{lx + lw / 2:.1f}" y="{total_h - 8:.1f}" fill="#94a3b8" '
             f'font-size="9" text-anchor="middle">{lbl}</text>'
@@ -199,7 +215,13 @@ def render_passage_svg(
     note_h = 4.2
 
     for col in range(RAW_DP_LANES):
-        lx, lw = _lane_x_and_width(col, pad_x=pad_x)
+        draw_col = (RAW_DP_LANES - 1 - col) if mirror else col
+        lx, lw = _lane_x_and_width(draw_col, pad_x=pad_x)
+        src_side = 0 if col < 8 else 1
+        dimmed = highlight_side is not None and src_side != highlight_side
+        note_op = 0.25 if dimmed else 1.0
+        body_op = 0.18 if dimmed else 0.65
+        op_attr = f' fill-opacity="{note_op:.2f}" stroke-opacity="{note_op:.2f}"' if dimmed else ""
         holding, open_kind = init_holds[col]
         open_beat = start_beat
 
@@ -220,11 +242,11 @@ def render_passage_svg(
                 fill = _HOLD_BODY_FILL[open_kind]
                 parts.append(
                     f'<rect x="{lx + 2.5:.1f}" y="{top_y:.1f}" width="{lw - 5.0:.1f}" height="{h:.1f}" '
-                    f'fill="{fill}" fill-opacity="0.65"/>'
+                    f'fill="{fill}" fill-opacity="{body_op:.2f}"/>'
                 )
                 parts.append(
                     f'<rect x="{lx + 1.0:.1f}" y="{y - note_h / 2:.1f}" width="{lw - 2.0:.1f}" '
-                    f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.6"/>'
+                    f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.6"{op_attr}/>'
                 )
                 holding = False
 
@@ -235,21 +257,21 @@ def render_passage_svg(
                 fill = _HOLD_BODY_FILL[open_kind]
                 parts.append(
                     f'<rect x="{lx + 1.0:.1f}" y="{y - note_h / 2:.1f}" width="{lw - 2.0:.1f}" '
-                    f'height="{note_h:.1f}" fill="{fill}" stroke="#ffffff" stroke-width="0.6"/>'
+                    f'height="{note_h:.1f}" fill="{fill}" stroke="#ffffff" stroke-width="0.6"{op_attr}/>'
                 )
 
             if val & int(TAP):
-                fill = _NOTE_FILL[_lane_kind(col)]
+                fill = _NOTE_FILL[_lane_kind(draw_col)]
                 parts.append(
                     f'<rect x="{lx + 1.0:.1f}" y="{y - note_h / 2:.1f}" width="{lw - 2.0:.1f}" '
-                    f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.6"/>'
+                    f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.6"{op_attr}/>'
                 )
 
             if (val & int(HOLD_END)) and (val & int(HOLD_START)):
                 # Coincident release/re-press: mark the junction distinctly from endpoints.
                 parts.append(
                     f'<line x1="{lx:.1f}" y1="{y:.1f}" x2="{lx + lw:.1f}" y2="{y:.1f}" '
-                    f'stroke="#22d3ee" stroke-width="2.0" data-role="hold-junction"/>'
+                    f'stroke="#22d3ee" stroke-width="2.0" data-role="hold-junction"{op_attr}/>'
                 )
 
         if holding:
@@ -260,7 +282,7 @@ def render_passage_svg(
             fill = _HOLD_BODY_FILL[open_kind]
             parts.append(
                 f'<rect x="{lx + 2.5:.1f}" y="{top_y:.1f}" width="{lw - 5.0:.1f}" height="{h:.1f}" '
-                f'fill="{fill}" fill-opacity="0.65"/>'
+                f'fill="{fill}" fill-opacity="{body_op:.2f}"/>'
             )
 
     parts.append("</svg>")
