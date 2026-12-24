@@ -27,13 +27,13 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
 - **Seeds:** `42, 43, 44`
 - **Results (strictly separated by evidence type):**
   - *Reconstruction loss (`train` / `val` MAE):* converged consistently across all 3 seeds (`train` `~1.30 → ~0.060`, `val_loss` `0.232 → best 0.1115–0.1238` at steps `4000–9500`, `end 0.1198–0.1340`).
-  - *Tier 1 synthetic probes (tempo-controlled):*
+  - *Tier 1 synthetic probes (coarse sanity suite: 9 one-hand + 5 two-hand single triplets, tempo-controlled):*
     - 1H `local_cnn`: `0.2222` (`B1`) → **`0.7778 ± 0.0907`** (margin `-0.0020 → +0.0746 ± 0.0281`); 1H `combined`: `0.8889` (`B0`/`B1`) → **`0.9630 ± 0.0524`** (2/3 seeds `9/9`).
     - 2H `local_cnn`: `1.0000` (`B1`, margin `+0.0107`) → **`1.0000 ± 0.0000`** (margin `+0.0481 ± 0.0276`); 2H `context_tr`: `0.6000` (`B1`) → **`0.8667 ± 0.0943`** (margin `-0.0065 → +0.0062 ± 0.0049`).
-  - *Tier 2 real `val` proxy retrieval (`iidx_dp`, `7,686` tempo-controlled queries):*
+  - *Tier 2 real `val` proxy retrieval (`iidx_dp`, `7,686` tempo-controlled queries; note: original Run 1/2/3 numbers below used legacy `prefix-200` ☆10-only calibration and `~same_chart` negatives—see **Phase 1 Fixed-Eval Re-Evaluation** below for corrected numbers):*
     - 1H `local_cnn`: `R@1 0.3169 ± 0.0045`, `R@5 0.6470 ± 0.0050`, `MRR 0.4647 ± 0.0038` (vs. `B1` `0.2710 / 0.4057` and `B0` `0.1993 / 0.2946`).
     - 2H `local_cnn`: `R@1 0.3673 ± 0.0047`, `R@5 0.6970 ± 0.0055`, `MRR 0.5144 ± 0.0045` (vs. `B1` `0.2929 / 0.4285`).
-    - 2H `context_tr`: **`R@1 0.3777 ± 0.0039`, `R@5 0.7013 ± 0.0074`, `MRR 0.5221 ± 0.0045`** (vs. `B1` `0.3316 / 0.4771` and `B0` `0.3123 / 0.4155`); `mirror_mean_cos = 1.0000`.
+    - 2H `context_tr`: **`R@1 0.3777 ± 0.0039`, `R@5 0.7013 ± 0.0074`, `MRR 0.5221 ± 0.0045`** (vs. `B1` `0.3316 / 0.4771` and `B0` `0.3123 / 0.4155`); `mirror_mean_cos = 1.0000` (structural invariance check by construction, not empirical evidence).
     - 2H `combined`: `R@1 0.3659 ± 0.0120`, `MRR 0.4758 ± 0.0126`.
   - *Tier 2 real `val` proxy retrieval (`bms_delta`, `1,316` queries, zero-shot OOD):*
     - 1H `local_cnn`: `R@1 0.6188 ± 0.0147`, `MRR 0.7373 ± 0.0086` (vs. `B1` `0.5874 / 0.7104`).
@@ -55,8 +55,8 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
 - **Baseline:** Run 1 (`--sources iidx_dp`, matched 10,000 steps, seeds `42, 43, 44`)
 - **Seeds:** `42, 43, 44`
 - **Results (strictly separated by evidence type):**
-  - *Reconstruction loss:* `train` ended `0.0801–0.1070` (vs. Run 1 `0.0580–0.0629`); mixed `val_loss` best `0.0774–0.1063` (not directly comparable to Run 1 `iidx_dp`-only `val_loss` `0.1115–0.1238` due to different `val` source mix).
-  - *Tier 1 synthetic probes (regressed on every learned axis):*
+  - *Reconstruction loss:* `train` ended `0.0801–0.1070` (vs. Run 1 `0.0580–0.0629`); mixed `val_loss` best **`0.0774–0.1063`** vs. Run 1 **`0.1115–0.1238`**. *(Correction 2026-12-24: `pretrain.py` used unfiltered `corpus.chart_indices("val")` with fixed `base_seed=20240101` in both Run 1 and Run 2, so the two `val_loss` numbers were directly comparable on the same mixed `iidx_dp + bms_delta` crops and Run 2 achieved lower mixed reconstruction loss; side effect: `best.pt` selection depended on BMS crops, though Run 3 evaluated `latest.pt`. Rejection remains based on Tier 1 regressions, 3× Tier 2 cross-seed variance, and zero `bms_delta` retrieval gain.)*
+  - *Tier 1 synthetic probes (coarse sanity suite: 9+5 single triplets; `-0.0741` = 2/27 flips, `-0.2000` = `2h_wide_spread_vs_narrow` `3/3 → 0/3`):*
     - 1H `local_cnn`: `0.7778 ± 0.0907` → **`0.7037 ± 0.0524`** (`-0.0741`, margin `+0.0746 → +0.0565`; hold CN/HCN margins dropped, fast scratch landing `3/3 → 2/3`, trill vs. jack `1/3 → 0/3`).
     - 2H `local_cnn`: `1.0000 ± 0.0000` → **`0.8000 ± 0.0000`** (`-0.2000`, margin `+0.0481 → +0.0303`; wide vs. narrow spread `3/3 → 0/3`).
     - 2H `context_tr`: `0.8667 ± 0.0943` → **`0.8000 ± 0.0000`** (`-0.0667`).
@@ -125,3 +125,33 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
   - Heavy self-positive augmentations (`±0.5` beat shift + `±8%` tempo + drop + jitter) combined with instance-discrimination InfoNCE induced a coarse lane-occupancy/hold shortcut that collapsed `context_tr` rank (`15.3 → 6.1`), weakened tempo selectivity, and overwrote Stage 1's cross-passage chart-style features.
   - Firing the `1H-MIRROR` hinge on 100% of batches while each structural hard negative appeared only ~20–25% of the time inverted the intended ordering (`1H-MIRROR` separated more strongly than `time_reverse` and `jackify`).
 - **Decision:** **Rejected** self-augmented instance-discrimination Stage 2 contrastive alignment. Keep Run 1 + Run 3 (`Stage 1 MAE` + `train`-fitted mean-centering) on `main` and leave `exp/stage2-contrastive` archived. Run Tier 3 blind human A/B judging on the adopted `Run 3` baseline before considering any future metric-learning stage (which, if revisited, should freeze the backbone, use multi-passage/real positives, and rebalance negative frequencies).
+
+### Run 3 Re-Evaluation (Phase 1 Fixed Eval Protocol: Full-`train` Calibration, Song-Aware Tier 2, `tempo_density` & `B1+center` Controls)
+
+- **ID / Branch:** `chore/eval-methodology-fixes` (offline re-evaluation of adopted Run 1 `latest.pt` checkpoints; no retraining)
+- **Date:** `2026-12-24`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), scalers & mean-centering fitted on **all `train` `iidx_dp` charts** (`1,730` charts = `35,628` passages across ☆10/11/12; replacing the prior biased `prefix-200` ☆10-only fit), evaluated on `val` (`7,686` `iidx_dp` queries with `5,438` having a same-song sibling in-window; `1,313` `bms_delta` queries with `443` having a sibling in-window; `test` sealed).
+- **Change & Hypothesis:** Fix two evaluation methodology bugs without changing model weights: (1) fit `DescriptorScaler` and `AxisCenterCalibrator` on full `train` `iidx_dp` instead of the first 200 ☆10 charts, and (2) exclude same-song sibling charts (`song_group_id`) from Tier 2 negatives while adding an untuned 2-feature `tempo_density` baseline (`-10·|Δlog BPM| − ‖Δ(onset_nps_log, peak_1s_nps_log)‖`) and a matched `B1 untrained + center` control.
+- **Seeds:** `42, 43, 44` (Run 1 / Run 3), `42` (`B1` untrained)
+- **Results (strictly separated by evidence type):**
+  - *Calibration-subset ablation on `seed 42` (`2H combined` song-aware MRR / `mrr_incl_siblings`):* `prefix200` (☆10 only) `0.7726 / 0.6904` → `strat200` `0.7728 / 0.6909` → `full_train` (`35,628` passages) `0.7723 / 0.6899` (`bms_delta`: `0.9107 → 0.9121 → 0.9118`). Removing the ☆10 prefix bias shifts MRR by `<0.002`.
+  - *Tier 1 synthetic sanity suite (9 one-hand + 5 two-hand single triplets; full-`train` calibration):*
+    - `B1 untrained + center`: `1H local_cnn` `0.3333` (margin `+0.0391`), `1H combined` `0.7778`, `2H context_tr` `0.6000`.
+    - `Run 3 + center` (3-seed): `1H local_cnn` **`0.8148 ± 0.0524`** (margin `+0.2244 ± 0.0727`), `1H combined` **`0.9630 ± 0.0524`**, `2H local_cnn` `1.0000 ± 0.0000`, `2H context_tr` **`0.8000 ± 0.0000`**.
+  - *Tier 2 real `val` proxy retrieval (song-aware `~same_song` MRR; legacy `mrr_incl_siblings` in parentheses):*
+
+| Model / Calibration | `iidx_dp` 1H `local_cnn` | `iidx_dp` 1H `combined` | `iidx_dp` 2H `local_cnn` | `iidx_dp` 2H `context_tr` | `iidx_dp` 2H `combined` | `bms_delta` 2H `combined` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tempo_density` (2-feat) | — | `0.4055` (`0.3686`) | — | — | `0.4841` (`0.4542`) | `0.7680` (`0.7207`) |
+| `B0 explicit` (full-train) | — | `0.3184` (`0.2957`) | — | — | `0.4474` (`0.4185`) | `0.6483` (`0.6295`) |
+| `B1 untrained` (`raw`, s42) | `0.4873` (`0.4054`) | `0.3427` (`0.3164`) | `0.5153` (`0.4283`) | `0.5812` (`0.4769`) | `0.5033` (`0.4672`) | `0.7128` (`0.6891`) |
+| `B1 untrained` (`center`, s42) | `0.5061` (`0.4203`) | **`0.5926`** (`0.5206`) | `0.5447` (`0.4499`) | `0.5888` (`0.4812`) | `0.7401` (`0.6343`) | **`0.9103`** (`0.8482`) |
+| `Run 1` (`raw`, 3-seed) | `0.5622 ± .0042` | `0.3520 ± .0066` | `0.6146 ± .0076` | `0.6311 ± .0043` | `0.5138 ± .0119` | `0.7044 ± .0062` |
+| `Run 3` (`center`, 3-seed) | **`0.5621 ± .0049`** (`0.4650`) | `0.5644 ± .0185` (`0.5099`) | **`0.6153 ± .0080`** (`0.5148`) | **`0.6348 ± .0025`** (`0.5253`) | **`0.7500 ± .0162`** (`0.6714`) | `0.9029 ± .0067` (`0.8537`) |
+
+  - *Structural invariance check (not empirical evidence):* `mirror_mean_cos = 1.0000 ± 0.0000` by construction on all 2H axes.
+- **Key Takeaways:**
+  - **Calibration fix validated:** Switching from biased `prefix-200` (☆10-only) to full-`train` (`35,628` passages) shifts MRR by `<0.002`, confirming Run 3's centering gain was not a ☆10 artifact.
+  - **Single learned axes & Tier 1 show genuine pretraining signal:** On `iidx_dp`, `Run 3` beats `B1+center`, `tempo_density`, and `B0` on every individual learned axis (`1H local_cnn` `+0.0560`, `2H local_cnn` `+0.0706`, `2H context_tr` `+0.0460` over `B1+center`), and cleanly beats `B1+center` on Tier 1 (`1H local_cnn` `0.8148` vs. `0.3333`).
+  - **Critical Tier 2 proxy limitation uncovered:** Adding a matched `B1 untrained + center` control reveals that an untrained random-projection encoder combined with `explicit` reaches `0.7401` `iidx_dp` 2H `combined` MRR (within `0.010` of Run 3's `0.7500`) and *beats* Run 3 on `iidx_dp` 1H `combined` (`0.5926` vs. `0.5644`) and `bms_delta` 2H `combined` (`0.9103` vs. `0.9029`). Thus same-chart Tier 2 `combined` MRR heavily rewards random-projection chart fingerprinting and serves only as a regression floor—**Tier 3 blind human A/B judging (`Run 3` vs. `B0` and `B1+center`) is mandatory** before trusting retrieval quality or adding new metric-learning stages.
+- **Decision:** Keep `Stage 1 MAE + full-train mean-centering` on `main` (replacing the biased `max_charts=200` default) and adopt the song-aware Tier 2 + `tempo_density` + `B1+center` evaluation protocol. Gate all future retrieval claims on Tier 3 blind human judging.
