@@ -20,3 +20,6 @@ train = [
 
 [tool.setuptools.packages.find]
 include = ["iidx_dp*"]
+
+[tool.setuptools.package-data]
+iidx_dp = ["judge_ui.html"]
