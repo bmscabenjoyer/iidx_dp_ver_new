@@ -92,3 +92,27 @@ tools/dsh/run.sh --tier off|low|high --mode read-only|workspace-write \
 - **Verify every write:** After a `workspace-write` worker finishes, inspect `git status` and `git diff --stat` and run/verify the key tests directly before accepting the result.
 - **Secrets & rules apply:** Never embed API keys or secrets in prompts or logs (`DEEPSEEK_API_KEY` is loaded automatically). All rules in this file—including the sealed `test` split and clean commit/branch rules—apply to workers.
 
+## Codex Escalation & Code Review (`codex`)
+
+Use **Codex CLI** via [tools/codex/run.sh](tools/codex/run.sh) (ChatGPT-authenticated, cross-model OpenAI provider) as an **independent code reviewer** and **high-reasoning escalation worker** complementing `tools/dsh/run.sh`. It enforces `approval_policy="never"` and `--ephemeral` by default, stores full JSONL/stderr logs in `/tmp/codex-workers/`, and prints only the final message plus a one-line summary.
+
+```bash
+# Independent read-only code review (default: --uncommitted, --effort medium)
+tools/codex/run.sh review --uncommitted
+tools/codex/run.sh review --base main --effort high
+tools/codex/run.sh review --commit <sha> --effort medium
+
+# Escalation worker (default: --effort medium --mode read-only; pass --mode workspace-write to edit)
+tools/codex/run.sh --effort medium --mode read-only \
+  "<goal, scope/constraints, verify command, concise summary format>"
+```
+
+- **Role split with `dsh`:** Keep routine bounded subtasks (synthetic tests, simple lookups/edits, formatting) on `tools/dsh/run.sh` to preserve Codex usage quota and speed. Escalate to `tools/codex/run.sh` for:
+  - **Independent code review** before committing non-trivial changes or merging `feat/*` / `exp/*` into `main`—especially auditing `test`-split sealing, song-family grouping, coordinate/time contracts (`raw 1P/2P` vs. `canonical hand`, `ms` vs. `beats`, hold boundaries), and evidence separation. (For a custom checklist over a specific diff scope, use worker `--mode read-only`, since `codex exec review` disallows combining `--uncommitted`/`--base`/`--commit` with a custom prompt.)
+  - **Harder coding or debugging** when `dsh` stalls on subtle numerical/tensor bugs or complex multi-file edits.
+- **Effort levels (`--effort`):** `low` (quick sanity check), `medium` (default for commit review and coding), `high` (core model/eval audits and subtle bug hunts).
+- **Read-only review guarantee:** `tools/codex/run.sh review` always forces `sandbox_mode="read-only"` so reviews cannot modify repository files.
+- **Options:** `--model <model>`, `--cwd <dir>`, `--task-file <file>`, `--log-dir <dir>`; worker mode also supports `--add-dir <abs-dir>`, `--worktree`, `--output-schema <file>`, `--persist`, and `--session-id <id>`.
+- **Host execution note:** `codex` requires access to `~/.codex` credentials and OpenAI endpoints, so host agents must invoke `tools/codex/run.sh` outside a network-restricted sandbox while relying on Codex's own internal `read-only` / `workspace-write` sandbox.
+- **Same guardrails apply:** Do not read `/tmp/codex-workers/` logs on successful runs; verify `git status`, `git diff --stat`, and key tests after any `workspace-write` run; never delegate architecture/modeling decisions, `test`-split handling, or remote GPU jobs; never embed secrets.
+

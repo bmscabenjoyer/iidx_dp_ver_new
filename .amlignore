@@ -8,3 +8,10 @@ __pycache__/
 *.pth
 *.npz
 *.parquet
+.agents/
+.aws/
+.codex/
+.claude/
+.env
+.env.*
+*.ckpt
