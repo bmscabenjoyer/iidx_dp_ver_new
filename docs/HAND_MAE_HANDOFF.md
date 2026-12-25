@@ -29,7 +29,7 @@ experimental and the grid baseline on `main` is unchanged. See
   `BSS`/`MSS` junctions preserved) improved real `val` 1H MRR (`6,658` passages)
   from `0.3805` (`mean_max`) to `0.4594` (`mid / ms_rate_resid + w_hold=0.25`)
   and `0.4666` (`ctx / mean_std_delta + w_hold=0.25`) vs. `H0_TR` `0.3808`,
-  boosting hold-bearing `val` MRR by `+0.091–0.096` with zero tap-only regression.
+  boosting hold-bearing `val` MRR by `+0.091–0.096` with minimal tap-only drift (`-0.0010` / `-0.0014`).
 - Next step: run Tier 3 blind human A/B judging on real `val` 1H passages
   (`H3 + hold axis` vs. adopted `Run 3` grid 1H) or start Stage 2 frozen DP fusion.
 - Use `python -m iidx_dp.pretrain_hand --help` and

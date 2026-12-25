@@ -29,7 +29,7 @@ remains adopted. See the [experiment design](HAND_MAE.md) and
 [implementation handoff](HAND_MAE_HANDOFF.md).
 
 - **2026-12-26 — Merge `CN` and `HCN` for pattern similarity; combine an explicit hold axis:**
-  - `CN` and `HCN` share identical physical hand motion and differ only in gauge survival (difficulty, especially `HARD`/`EXH`). Merge them into physical key-hold geometry for single-hand *pattern similarity* (mirroring our `1P↔2P` similarity vs. difficulty split), while keeping full `CN`/`HCN`/`BSS`/`MSS` intact in raw `ChartEvents` for downstream difficulty heads.
+  - `CN` and `HCN` share identical physical hand motion and differ only in gauge survival (difficulty, especially `HARD`/`EXH`). Merge them into physical key-hold geometry in the explicit hold axis and pattern probes (mirroring our `1P↔2P` similarity vs. difficulty split), while keeping full `CN`/`HCN`/`BSS`/`MSS` intact in raw `ChartEvents` for downstream difficulty heads. (Note: frozen Run 8 `H3` checkpoints still take 5-channel hold inputs; future encoder retrains may collapse key holds to 3 channels `[in_active, start, end]` if strict encoder-level `CN`/`HCN` invariance is needed.)
   - Do **not** add masked hold reconstruction targets without audio (musical hold length and tap-vs-hold choice are ill-posed from chart taps alone). Instead, keep holds as visible context in `H3` and combine a separate event-native 8-dim explicit hold axis (`iidx_dp/hand_readout.py`, `CN`/`HCN` merged, `BSS`/`MSS` junctions preserved) at retrieval readout.
 
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)

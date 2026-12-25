@@ -70,12 +70,14 @@ def hold_axis_features(inputs: HandInputs) -> np.ndarray:
 
     has_tap = (inputs.taps > 0.5).any(axis=1)
     times = inputs.visible_times_ms.astype(np.float64)
-    dur_ms = max(float(times[-1] - times[0]), 250.0) if n >= 2 else 250.0
-    dur_s = dur_ms / 1000.0
+    elapsed_ms = float(times[-1] - times[0]) if n >= 2 else 0.0
+    dur_s = max(elapsed_ms, 250.0) / 1000.0
     dt = np.diff(times) if n >= 2 else np.zeros((0,), dtype=np.float64)
 
     key_hold_ms = float(dt[key_in[1:].any(axis=1)].sum()) if n >= 2 else 0.0
     scr_hold_ms = float(dt[scr_in[1:]].sum()) if n >= 2 else 0.0
+    key_frac = float(np.clip(key_hold_ms / elapsed_ms, 0.0, 1.0)) if elapsed_ms > 0.0 else 0.0
+    scr_frac = float(np.clip(scr_hold_ms / elapsed_ms, 0.0, 1.0)) if elapsed_ms > 0.0 else 0.0
 
     return np.array(
         [
@@ -83,10 +85,10 @@ def hold_axis_features(inputs: HandInputs) -> np.ndarray:
             float((key_any.any(axis=1) & has_tap).mean()),
             float(np.log1p(key_starts.sum() / dur_s)),
             float(key_in.sum(axis=1).mean()),
-            float(np.clip(key_hold_ms / dur_ms, 0.0, 1.0)),
+            key_frac,
             float(scr_any.mean()),
             float(np.log1p((scr_ends & scr_starts).sum() / dur_s)),
-            float(np.clip(scr_hold_ms / dur_ms, 0.0, 1.0)),
+            scr_frac,
         ],
         dtype=np.float32,
     )
@@ -312,21 +314,25 @@ def symmetric_maxsim(
         raise ValueError(f"window must be >= 1, got {window}")
     if len(seq_a) == 0 or len(seq_b) == 0:
         return 0.0
+    if seq_a.shape[1] != seq_b.shape[1]:
+        raise ValueError(f"channel mismatch: {seq_a.shape[1]} vs {seq_b.shape[1]}")
+
+    eff = min(window, len(seq_a), len(seq_b))
+    expected_dim = eff * seq_a.shape[1]
+    if token_mean is not None and token_mean.shape[-1] != expected_dim:
+        raise ValueError(f"token_mean dim ({token_mean.shape[-1]}) != expected ({expected_dim})")
 
     def _window_tokens(seq: np.ndarray) -> np.ndarray:
-        eff = min(window, len(seq))
         if eff == 1:
             toks = seq
         else:
             toks = np.concatenate([seq[i : len(seq) - eff + 1 + i] for i in range(eff)], axis=1)
-        if token_mean is not None and token_mean.shape[-1] == toks.shape[-1]:
+        if token_mean is not None:
             toks = toks - token_mean
         return _l2_normalize(toks)
 
     ua = _window_tokens(seq_a)
     ub = _window_tokens(seq_b)
-    if ua.shape[1] != ub.shape[1]:
-        return 0.0
     sim = ua @ ub.T
     return 0.5 * (float(sim.max(axis=1).mean()) + float(sim.max(axis=0).mean()))
 

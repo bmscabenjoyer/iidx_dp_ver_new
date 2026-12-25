@@ -128,6 +128,18 @@ class TestHandReadout(unittest.TestCase):
         self.assertEqual(cal.hold_mean.shape, (HOLD_AXIS_DIM,))
         seq = np.arange(12, dtype=np.float64).reshape(4, 3) + 1.0
         self.assertAlmostEqual(symmetric_maxsim(seq, seq, window=3), 1.0, places=6)
+        # Shared effective window handles sequences shorter than `window` cleanly.
+        const2 = np.ones((2, 3), dtype=np.float64)
+        const3 = np.ones((3, 3), dtype=np.float64)
+        self.assertAlmostEqual(symmetric_maxsim(const2, const3, window=3), 1.0, places=6)
+        with self.assertRaisesRegex(ValueError, "token_mean"):
+            symmetric_maxsim(const2, const3, token_mean=np.zeros(9), window=3)
+        # Short (<250ms) fully held passage must still report time fraction 1.0.
+        lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = HOLD_START
+        lanes[1, 1] = HOLD_END
+        short_f = hold_axis_features(_make_inputs(lanes, [0.0, 100.0]))
+        self.assertAlmostEqual(float(short_f[4]), 1.0, places=5)
 
 
 if __name__ == "__main__":

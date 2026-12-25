@@ -266,4 +266,4 @@ similarity claim follows from these nine probes.
 | `H3` `mid / ms_rate_resid` | `0.00` | `14/18` (`+0.079`) | `13/24` (`-0.409`) | `0.4493` | `0.4750` | `0.4457` |
 | **`H3` `mid / ms_rate_resid`** | **`0.25`** | **`14/18` (`+0.132`)** | **`16/24` (`+0.133`, 3/3)** | **`0.4594`** | **`0.5655`** | **`0.4443`** |
 
-- **Takeaway:** Factorized hold-axis fusion leaves tap-only ranking unchanged (`Δ no-hold MRR ≈ -0.001`), raises real `val` hold-bearing 1H MRR by `+0.091–0.096`, and flips lane-shifted `1h_hold_cn_vs_tap_only` to `3/3` pass without introducing an audio-less masked hold target. Next: Tier 3 blind human A/B on real `val` 1H passages (`H3 + hold axis` vs. adopted `Run 3` grid 1H) or Stage 2 frozen DP fusion.
+- **Takeaway:** Factorized hold-axis fusion causes only a tiny tap-only drift (`-0.0010` / `-0.0014` MRR), raises real `val` hold-bearing 1H MRR by `+0.091–0.096`, and flips lane-shifted `1h_hold_cn_vs_tap_only` to `3/3` pass without introducing an audio-less masked hold target. Next: Tier 3 blind human A/B on real `val` 1H passages (`H3 + hold axis` vs. adopted `Run 3` grid 1H) or Stage 2 frozen DP fusion.
