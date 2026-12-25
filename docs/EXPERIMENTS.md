@@ -156,11 +156,39 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
   - **Critical Tier 2 proxy limitation uncovered:** Adding a matched `B1 untrained + center` control reveals that an untrained random-projection encoder combined with `explicit` reaches `0.7401` `iidx_dp` 2H `combined` MRR (within `0.010` of Run 3's `0.7500`) and *beats* Run 3 on `iidx_dp` 1H `combined` (`0.5926` vs. `0.5644`) and `bms_delta` 2H `combined` (`0.9103` vs. `0.9029`). Thus same-chart Tier 2 `combined` MRR heavily rewards random-projection chart fingerprinting and serves only as a regression floor—**Tier 3 blind human A/B judging (`Run 3` vs. `B0` and `B1+center`) is mandatory** before trusting retrieval quality or adding new metric-learning stages.
 - **Decision:** Keep `Stage 1 MAE + full-train mean-centering` on `main` (replacing the biased `max_charts=200` default) and adopt the song-aware Tier 2 + `tempo_density` + `B1+center` evaluation protocol. Gate all future retrieval claims on Tier 3 blind human judging.
 
-### Single-hand MAE Tier 1 synthetic check (2026-12-25)
+### H1/H2 single-hand MAE (2026-12-25, exp/hand-event-mae)
+
+- Hypothesis: mixing timing reconstruction into placement training may improve
+  physical-time sensitivity. H1 uses placement only. H2 assigns each crop
+  placement or timing with equal probability. Both use the same 128-channel
+  3/5/5 CNN and single-hand 16 s crops.
+- Corpus: `v1_dp10_dp12_bms_ereter_20261223` SHA-256
+  `22f5589bd12567251d6be4ca0d73d368f2f43f251d33ecd937ec37d297fe4fbe`.
+  IIDX DP10–12 only, family-grouped train and fixed val (seed 20261225,
+  64 crops per task). Test sealed. Reject tap/hold conflicts with counted retries.
+- Completed remote comparison (archived at `4d469e4`): 10,000 steps each,
+  AdamW at constant 0.0003, batch 32, seeds 42/43/44. All six final checkpoints
+  reproduced the logged validation metrics on CPU within 0.000008 absolute error.
+
+| Placement reconstruction (1,648 rows) | Key AP | Scratch AP | Exact chord | Loss |
+| --- | ---: | ---: | ---: | ---: |
+| H1, 10k steps | 0.4339 | 0.5933 | 15.15% | 1.1541 |
+| H2, 10k steps | 0.4250 | 0.6088 | 13.33% | 1.1619 |
+| H1, 5k steps (logged) | 0.4150 | 0.5955 | 13.33% | 1.1754 |
+
+- Three-seed means. At equal steps, all seeds favor H1 on key AP and exact
+  chords and H2 on scratch AP. H1 saw 320,000 placement crops per run; at
+  similar placement exposure (H1 5k vs H2 10k), H2 led both AP metrics across
+  seeds. Only 20 masked rows had hold context.
+- Timing reconstruction: H2 vs uniform interpolation reduced MAE from 63.37
+  to 58.52 ms (1,597 hidden events) and mean span KL from 0.05792 to 0.04632.
+  On 423 irregular spans (gap range >0.01 ms), MAE fell from 89.16 to
+  77.19 ms. H1 has no timing head.
+
+#### Tier 1 single-hand synthetic check (2026-12-25)
 
 Frozen H1 (placement) and H2 (placement or timing) after 10,000 steps
 on IIDX DP10–12 train (`22f5589bd125…`), compared with random H0.
-See `exp/hand-event-mae` at `4d469e4` for training and reconstruction results.
 Each cell counts seeds (42, 43, 44) where the designated positive had higher
 cosine similarity to the anchor than the negative. Inputs were raw synthetic
 events, with mean and max concatenated over valid final CNN outputs, without
