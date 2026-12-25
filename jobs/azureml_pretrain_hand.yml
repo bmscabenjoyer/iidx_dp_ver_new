@@ -1,0 +1,38 @@
+# Replace asset, environment and compute placeholders in a local copy.
+# Override inputs.variant, inputs.seed and inputs.steps for each run.
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+type: command
+experiment_name: iidx-dp-hand-mae
+code: ..
+command: >-
+  python -m iidx_dp.pretrain_hand
+  --corpus "${{inputs.corpus}}"
+  --out-dir "${{outputs.run_dir}}"
+  --variant ${{inputs.variant}}
+  --seed ${{inputs.seed}}
+  --steps ${{inputs.steps}}
+  --batch-size 32
+  --lr 3e-4
+  --warmup-steps 500
+  --min-lr-ratio 0.05
+  --timing-weight 10.0
+  --eval-every 500
+  --val-crops 256
+  --hold-val-crops 64
+  --device cuda
+inputs:
+  corpus:
+    type: uri_folder
+    path: azureml:<DATA_ASSET>:<DATA_VERSION>
+    mode: download
+  variant: H3
+  seed: 42
+  steps: 10000
+outputs:
+  run_dir:
+    type: uri_folder
+    mode: rw_mount
+environment: azureml:<ENVIRONMENT>:<ENV_VERSION>
+compute: azureml:<COMPUTE_CLUSTER>
+resources:
+  instance_count: 1
