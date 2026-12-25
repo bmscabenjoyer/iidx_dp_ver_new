@@ -155,3 +155,31 @@ Record both **adopted** and **rejected** experiments concisely. Always separate 
   - **Single learned axes & Tier 1 show genuine pretraining signal:** On `iidx_dp`, `Run 3` beats `B1+center`, `tempo_density`, and `B0` on every individual learned axis (`1H local_cnn` `+0.0560`, `2H local_cnn` `+0.0706`, `2H context_tr` `+0.0460` over `B1+center`), and cleanly beats `B1+center` on Tier 1 (`1H local_cnn` `0.8148` vs. `0.3333`).
   - **Critical Tier 2 proxy limitation uncovered:** Adding a matched `B1 untrained + center` control reveals that an untrained random-projection encoder combined with `explicit` reaches `0.7401` `iidx_dp` 2H `combined` MRR (within `0.010` of Run 3's `0.7500`) and *beats* Run 3 on `iidx_dp` 1H `combined` (`0.5926` vs. `0.5644`) and `bms_delta` 2H `combined` (`0.9103` vs. `0.9029`). Thus same-chart Tier 2 `combined` MRR heavily rewards random-projection chart fingerprinting and serves only as a regression floor—**Tier 3 blind human A/B judging (`Run 3` vs. `B0` and `B1+center`) is mandatory** before trusting retrieval quality or adding new metric-learning stages.
 - **Decision:** Keep `Stage 1 MAE + full-train mean-centering` on `main` (replacing the biased `max_charts=200` default) and adopt the song-aware Tier 2 + `tempo_density` + `B1+center` evaluation protocol. Gate all future retrieval claims on Tier 3 blind human judging.
+
+### Single-hand MAE Tier 1 synthetic check (2026-12-25)
+
+Frozen H1 (placement) and H2 (placement or timing) after 10,000 steps
+on IIDX DP10–12 train (`22f5589bd125…`), compared with random H0.
+See `exp/hand-event-mae` at `4d469e4` for training and reconstruction results.
+Each cell counts seeds (42, 43, 44) where the designated positive had higher
+cosine similarity to the anchor than the negative. Inputs were raw synthetic
+events, with mean and max concatenated over valid final CNN outputs, without
+centering or descriptor fusion.
+
+| One-hand probe | H0 | H1 | H2 |
+| --- | ---: | ---: | ---: |
+| Ascending vs descending stairs | 3 | 3 | 3 |
+| Trill vs jack | 0 | 1 | 0 |
+| Axis vs chord jack | 0 | 2 | 2 |
+| Denim vs wide chord | 3 | 3 | 3 |
+| Fast landing vs isolated scratch | 3 | 3 | 3 |
+| CN vs taps | 0 | 0 | 0 |
+| HCN vs CN | 0 | 0 | 0 |
+| Tempo +8% vs +37% | 3 | 3 | 3 |
+| Chord offset 10 ms vs 100 ms | 0 | 0 | 0 |
+| **Total out of 27** | **12** | **15** | **14** |
+
+First-block totals were 11/12/12 for H0/H1/H2. Mean-only final pooling
+gave 13/14/14. The H1 lead depends on pooling. Both hold positives also
+change lanes, limiting interpretation. No adoption decision or human
+similarity claim follows from these nine probes.
