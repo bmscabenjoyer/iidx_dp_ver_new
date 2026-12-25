@@ -164,6 +164,8 @@ def encode_pooled_inputs(
     batch_size: int = 32,
 ) -> np.ndarray:
     """Encode unmasked HandInputs into mean+max pooled float64 vectors."""
+    if axis not in ("local", "mid", "context"):
+        raise ValueError(f'axis must be "local", "mid", or "context", got {axis!r}')
     device = next(model.parameters()).device
     training = model.training
     model.eval()
@@ -172,7 +174,13 @@ def encode_pooled_inputs(
         for start in range(0, len(rows), batch_size):
             batch = collate_inputs(rows[start : start + batch_size], device)
             out = model(batch)
-            pooled = _masked_mean_max_pool(getattr(out, axis), batch.valid)
+            if axis == "mid":
+                if out.mid is None:
+                    raise ValueError('axis="mid" requires HandModel with transformer_layers >= 2')
+                hidden = out.mid
+            else:
+                hidden = getattr(out, axis)
+            pooled = _masked_mean_max_pool(hidden, batch.valid)
             chunks.append(pooled.cpu().numpy().astype(np.float64))
     finally:
         model.train(training)
@@ -276,7 +284,7 @@ def main(argv: list[str] | None = None) -> None:
     ).eval()
     model.load_state_dict(state["model"])
     if args.readout == "mean_max":
-        axis = "context" if args.layer == "mid" else args.layer
+        axis = args.layer
         center = None
         if args.corpus is not None:
             corpus = Corpus.open(args.corpus, allow_test=False)

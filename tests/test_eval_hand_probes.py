@@ -40,6 +40,17 @@ class TestHandProbes(unittest.TestCase):
         self.assertEqual(fact["readout"], "ms_rate_resid")
         self.assertTrue(model.training is False)
 
+    def test_evaluate_hand_probes_mid_axis(self):
+        torch.manual_seed(0)
+        h3_model = HandModel(timing=True, transformer_layers=2).eval()
+        report = evaluate_hand_probes(h3_model, axis="mid")
+        self.assertEqual(report["axis"], "mid")
+        self.assertEqual(report["total"], 6)
+
+        h2_model = HandModel(timing=True, transformer_layers=0).eval()
+        with self.assertRaises(ValueError):
+            evaluate_hand_probes(h2_model, axis="mid")
+
 
 if __name__ == "__main__":
     unittest.main()
