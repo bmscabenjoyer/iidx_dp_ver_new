@@ -272,3 +272,22 @@ similarity claim follows from these nine probes.
   - Pretrained `H3` consistently outperforms matched random `H0_TR` on full-`val` 1H retrieval (`+0.0711` MRR / `+6.97%p` R@1 on `mid / ms_rate_resid`; `+0.0578` MRR / `+5.58%p` R@1 on `ctx / mean_std_delta`) with tight cross-seed std (`±0.0034–0.0035`).
   - Hold-query gains are genuinely complementary rather than a binary hold-presence shortcut: `binary_hold_only` scores `0.0376` hold MRR, `hold_axis_only` alone scores `0.2926`, `H3` `learned_only` scores `0.3008–0.3135`, and `factorized` reaches `0.3742–0.3743` (`+0.0608–0.0734` over `learned_only` and `+0.0816–0.0817` over `hold_axis_only`) with minimal tap-only drift (`-0.0011` MRR).
   - Because `H0_TR` still passes `13–14/18` on `Obs6` and reaches `0.3555` hold MRR with `factorized` readout, synthetic probes and same-chart `val` retrieval remain regression/diagnostic floors—not proof of perceptual superiority. **Next required gate:** Tier 3 blind human A/B judging on real `val` 1H passages (`H3 + hold axis` vs. adopted `Run 3` grid 1H) before deciding on Stage 2 DP fusion or `main` adoption.
+
+#### Tier 3 Blind 1H SVG A/B Judging (`Run 8 H3 + hold axis` vs. `Run 3 grid 1H`, single evaluator, 2026-12-26)
+
+- **Packet:** `runs/tier3_val_run8_h3_vs_run3_1h/` (`40` unique-song `iidx_dp` `val` queries stratified across `14` hold-bearing + `26` tap-only and `DP10=14 / DP11=13 / DP12=13`; `test` sealed). Shared candidate pool: `28,820` 1H 4-bar passages (`min_hand_events=12`, tempo-matched `|Δlog BPM| <= 0.10`, cross-song top-1 agreement `23/28,816 = 0.08%`). Rendered as blind 8-lane canonical 1H strips on a fixed **physical `ms` vertical axis** (`80 px/s`, bottom-aligned at `start_ms`, zero chart/side/system metadata).
+- **Systems:** **A** = `run8_h3_mid_hold_s42` (`H3` `seed42 best.pt`, `mid / ms_rate_resid`, `w_hold=0.25`, train-only `512` crops); **B** = `run3_grid_1h_combined_s42` (adopted `Run 3` `DPChartEncoder` `seed42 latest.pt`, `0.35 local_cnn` full-train centered + `0.20 explicit` 1H).
+- **Outcome (`40/40` answered; single evaluator's play-feel — not universal difficulty/similarity):**
+
+| Slice | Items | **A (`H3+hold`) Wins** | B (`Run 3 1H`) Wins | Ties | Neither | A Decisive Rate | Two-Sided Sign Test `p` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **All** | **40** | **37** | **2** | 0 | 1 | **94.9%** | **`2.84e-9`** |
+| **Hold** | 14 | **13** | 0 | 0 | 1 | **100.0%** | `0.0002` |
+| **No-Hold** | 26 | **24** | 2 | 0 | 0 | **92.3%** | `1.05e-5` |
+| DP10 / DP11 / DP12 | 14 / 13 / 13 | 13 / 12 / 12 | 1 / 1 / 0 | 0 | 0 / 0 / 1 | 92.9% / 92.3% / 100.0% | `<= 0.0034` |
+
+- **Diagnostics & Caveats:**
+  - Position balance matched true randomization (`right 23 / left 16 / neither 1` vs. true A assignment `right 21 / left 19`).
+  - Candidate audit revealed why `Run 3 grid 1H` lost decisively: its `10 ms` grid `rhythm` channels caused strong BPM lock-in (`32/40` candidates within `±0.5 BPM` of query vs. `1/40` for `H3`), leading to large density mismatch (`event-count MAE 11.85` vs. `4.55` for `H3`) and missed holds (`3/14` vs. `14/14`).
+  - Note: Because `Run 3 grid 1H` was weakened by BPM-channel lock-in, this win validates `H3 + hold axis` over the adopted 1H grid baseline for this evaluator, while isolating Stage 1 MAE pretraining vs. readout (`H3` vs. `H0_TR`) remains an optional future sanity check.
+- **Decision:** Proceed to **Stage 2 Event-Based Two-Hand DP Fusion** on a new branch `exp/dp-event-fusion` (frozen `H3` + Dual-Stream Interleaved continuous-`ms` 2H Fusion Transformer, verified across 3 seeds before any joint fine-tuning or `main` adoption).

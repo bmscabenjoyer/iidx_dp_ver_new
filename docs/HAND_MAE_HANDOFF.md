@@ -36,9 +36,15 @@ experimental and the grid baseline on `main` is unchanged. See
   (`0.3742` hold / `0.3238` no-hold), beating matched random `H0_TR` (`0.2531` / `0.2715` all MRR),
   `hold_axis_only` (`0.2926` hold MRR), and tie-aware `binary_hold_only` (`0.0376` hold MRR),
   with minimal tap-only drift (`-0.0011` MRR).
-- Next required gate: run Tier 3 blind human A/B judging on real `val` 1H passages
-  (`H3 + hold axis` vs. adopted `Run 3` grid 1H) before deciding on Stage 2 DP fusion
-  or `main` adoption.
+- Tier 3 blind 1H SVG A/B judging (single evaluator, `40` unique `val` songs,
+  fixed `80 px/s` physical-`ms` axis, `14` hold + `26` no-hold): `Run 8 H3`
+  (`mid / ms_rate_resid + w_hold=0.25`) beat adopted `Run 3` grid 1H **`37–2`**
+  (`1 neither`, `94.9%`, `p = 2.84e-9`; hold `13–0`, no-hold `24–2`). Candidate
+  diagnostics showed `Run 3` grid 1H latched onto exact BPM (`32/40` within `±0.5 BPM`,
+  event-count MAE `11.85` vs. `4.55`), whereas `H3 + hold axis` matched density,
+  pattern shape, and holds (`14/14` vs. `3/14`).
+- Next step: Stage 2 frozen-`H3` two-hand DP fusion on `exp/dp-event-fusion`
+  (see `docs/DP_FUSION.md`).
 - Use `python -m iidx_dp.pretrain_hand --help`, `python -m iidx_dp.eval_hand_probes --help`,
   and `python -m iidx_dp.eval_hand_retrieval --help`. Data check on IIDX DP train
   (fingerprint `22f5589bd125...`) has 1 TAP + HCN release conflict (chart 686,
