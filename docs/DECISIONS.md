@@ -28,6 +28,10 @@ hold context without hold targets. Defer motor-load modeling. The grid model
 remains adopted. See the [experiment design](HAND_MAE.md) and
 [implementation handoff](HAND_MAE_HANDOFF.md).
 
+- **2026-12-26 — Merge `CN` and `HCN` for pattern similarity; combine an explicit hold axis:**
+  - `CN` and `HCN` share identical physical hand motion and differ only in gauge survival (difficulty, especially `HARD`/`EXH`). Merge them into physical key-hold geometry for single-hand *pattern similarity* (mirroring our `1P↔2P` similarity vs. difficulty split), while keeping full `CN`/`HCN`/`BSS`/`MSS` intact in raw `ChartEvents` for downstream difficulty heads.
+  - Do **not** add masked hold reconstruction targets without audio (musical hold length and tap-vs-hold choice are ill-posed from chart taps alone). Instead, keep holds as visible context in `H3` and combine a separate event-native 8-dim explicit hold axis (`iidx_dp/hand_readout.py`, `CN`/`HCN` merged, `BSS`/`MSS` junctions preserved) at retrieval readout.
+
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)
 
 These preferences were stated by the user during `iidx_dp_production` work. They describe **one player's feel** and can be refined with new human judgments:

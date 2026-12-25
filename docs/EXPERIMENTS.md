@@ -249,3 +249,21 @@ similarity claim follows from these nine probes.
   - Adding the 2-layer visible-time Transformer (`H3`) produced large, low-variance reconstruction gains across every metric (`key_ap +0.1105`, `exact +9.40%p`, `hold_val key_ap +0.1249`, `timing KL -41.6%`, `timing MAE -24.0%`).
   - Plain unmasked `mean_max` pooling still under-exposes H3's learned structure on frozen retrieval probes (bag-of-lanes residual dominance, missing event-rate readout, and unsupervised hold-kind attenuation).
 - **Decision:** **Keep experimental** on `exp/hand-event-mae` (grid baseline on `main` unchanged). Next step is offline readout / `val` 1H retrieval diagnostics and blind A/B judging on frozen `H3` before deciding on hold auxiliary supervision or Stage 2 DP fusion.
+
+#### Run 8 Offline Readout & Explicit Hold-Axis Evaluation (`H3` vs. `H0_TR`, 3 seeds, 2026-12-26)
+
+- **Setup:** Frozen Run 8 `H3` `best.pt` vs. matched random `H0_TR` (seeds `42, 43, 44`), calibrated strictly on `train` (`512` unmasked IIDX DP10–12 crops, `test` sealed), evaluated on 6 pattern probes (`Obs6`, excluding difficulty-only `HCN`-vs-`CN`), 8 legacy Tier 1 probes (`Tier1_8`), and real `val` 1H 4-bar passages (`80` `iidx_dp` `val` charts = `6,658` passages: `794` hold-bearing + `5,864` tap-only; tempo-controlled `|Δlog BPM| <= 0.10`, song-aware negatives).
+- **Pooling / layer findings (3-seed means, `w_hold = 0.00`):**
+  - `mean_max` was the weakest readout (`H3` `val` 1H MRR `0.3805` vs. `H0_TR` `0.2947`). Switching to `ctx / mean_std_delta` (`0.4553` vs. `0.3890`) or `tr1 (mid) / ms_rate_resid` (`0.4493` vs. `0.3692`, `Obs6` `14/18` vs. `13/18`) improved real `val` 1H MRR by `+0.069–0.075` with zero retraining.
+  - Sliding-window `tr1 / MaxSim(w=3)` (candidate re-ranking) reached `19/21` on `Obs7` and flipped `shifted_stair_vs_reordered_chords` positive (`-0.078 → +0.020`).
+- **Explicit 8-dim hold-axis fusion (`iidx_dp/hand_readout.py`, `CN`/`HCN` merged, `BSS`/`MSS` junctions preserved, `w_hold = 0.25`):**
+
+| Model / Readout | `w_hold` | `Obs6 (/18)` | `Tier1_8 (/24)` (`hold_cn_vs_tap`) | `val` 1H MRR (all) | `val` 1H (hold, `794`) | `val` 1H (no-hold, `5,864`) |
+| --- | ---: | :---: | :---: | ---: | ---: | ---: |
+| `H0_TR` `mid / ms_rate_resid` | `0.25` | `13/18` (`+0.138`) | `14/24` (`+0.036`) | `0.3808` | `0.5239` | `0.3603` |
+| `H3` `ctx / mean_std_delta` | `0.00` | `13/18` (`+0.073`) | `12/24` (`-0.720`) | `0.4553` | `0.4783` | `0.4521` |
+| **`H3` `ctx / mean_std_delta`** | **`0.25`** | `13/18` (`+0.128`) | `12/24` (`-0.101`) | **`0.4666`** | **`0.5746`** | **`0.4511`** |
+| `H3` `mid / ms_rate_resid` | `0.00` | `14/18` (`+0.079`) | `13/24` (`-0.409`) | `0.4493` | `0.4750` | `0.4457` |
+| **`H3` `mid / ms_rate_resid`** | **`0.25`** | **`14/18` (`+0.132`)** | **`16/24` (`+0.133`, 3/3)** | **`0.4594`** | **`0.5655`** | **`0.4443`** |
+
+- **Takeaway:** Factorized hold-axis fusion leaves tap-only ranking unchanged (`Δ no-hold MRR ≈ -0.001`), raises real `val` hold-bearing 1H MRR by `+0.091–0.096`, and flips lane-shifted `1h_hold_cn_vs_tap_only` to `3/3` pass without introducing an audio-less masked hold target. Next: Tier 3 blind human A/B on real `val` 1H passages (`H3 + hold axis` vs. adopted `Run 3` grid 1H) or Stage 2 frozen DP fusion.
