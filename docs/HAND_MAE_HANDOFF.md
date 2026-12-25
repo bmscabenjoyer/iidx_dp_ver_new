@@ -10,10 +10,12 @@ and verified across 3 seeds. The [Stage 1 design](HAND_MAE.md) remains
 experimental and the grid baseline on `main` is unchanged. See
 [the experiment log](EXPERIMENTS.md) (Run 8) for full 3-seed numbers.
 
-- 93 offline tests pass (`28` single-hand tests including balanced input norms,
+- 106 offline tests pass (`41` single-hand tests including balanced input norms,
   zero-leakage `span_dur`/`visible_times_ms`, H3 visible-only attention bias,
+  silent-hand continuous hold preservation, positional `chart_indices` indexing,
   padding/empty-crop invariance, exact H1/H2/H3 dropout resume, factorized
-  `hand_readout` `.npz` persistence, and 6-probe pattern eval).
+  `hand_readout` `.npz` persistence, 6-probe pattern eval, and deterministic
+  `eval_hand_retrieval` tie-aware evaluation).
 - Key Run 8 fixes over Run 7: direct single-hand extraction (`5.3×` faster),
   compact 5-channel holds (`0/40` dead channels), balanced input projections
   (eliminating the `9.4×` scratch init spike), visible `span_dur` + `timing_weight=10`,
@@ -23,17 +25,22 @@ experimental and the grid baseline on `main` is unchanged. See
   (`best.pt`, `latest.pt`, `metrics.jsonl`; all 6 verified on CPU within `7.6e-6 ms`).
   `H3` strongly outperformed `H2` on every reconstruction metric (`key_ap 0.5175`
   vs. `0.4070`, `exact 22.34%` vs. `12.94%`, `hold_val key_ap 0.3941` vs. `0.2692`,
-  `timing MAE 53.47 ms` vs. `59.90 ms`, `k=1 MAE 31.12 ms` vs. uniform `40.99 ms`).
+  `timing MAE 53.47 ms` vs. `59.90 ms` / uniform `70.32 ms`, `k=1 MAE 31.12 ms`
+  vs. `36.98 ms` / uniform `40.99 ms`).
 - Factorized single-hand readout (`iidx_dp/hand_readout.py`, `HandOutput.mid` +
   8-dim explicit hold axis with `CN`/`HCN` merged for pattern similarity and
-  `BSS`/`MSS` junctions preserved) improved real `val` 1H MRR (`6,658` passages)
-  from `0.3805` (`mean_max`) to `0.4594` (`mid / ms_rate_resid + w_hold=0.25`)
-  and `0.4666` (`ctx / mean_std_delta + w_hold=0.25`) vs. `H0_TR` `0.3808`,
-  boosting hold-bearing `val` MRR by `+0.091–0.096` with minimal tap-only drift (`-0.0010` / `-0.0014`).
-- Next step: run Tier 3 blind human A/B judging on real `val` 1H passages
-  (`H3 + hold axis` vs. adopted `Run 3` grid 1H) or start Stage 2 frozen DP fusion.
-- Use `python -m iidx_dp.pretrain_hand --help` and
-  `python -m iidx_dp.eval_hand_probes --help`. Data check on IIDX DP train
+  `BSS`/`MSS` junctions preserved) evaluated via `python -m iidx_dp.eval_hand_retrieval`
+  across all `375` `iidx_dp` `val` charts (`29,907` eligible queries = `3,285` hold +
+  `26,622` no-hold): `H3` `mid / ms_rate_resid` (`w_hold=0.25`) reached `0.3242` all MRR
+  (`0.3743` hold / `0.3181` no-hold) and `H3` `ctx / mean_std_delta` reached `0.3293` all MRR
+  (`0.3742` hold / `0.3238` no-hold), beating matched random `H0_TR` (`0.2531` / `0.2715` all MRR),
+  `hold_axis_only` (`0.2926` hold MRR), and tie-aware `binary_hold_only` (`0.0376` hold MRR),
+  with minimal tap-only drift (`-0.0011` MRR).
+- Next required gate: run Tier 3 blind human A/B judging on real `val` 1H passages
+  (`H3 + hold axis` vs. adopted `Run 3` grid 1H) before deciding on Stage 2 DP fusion
+  or `main` adoption.
+- Use `python -m iidx_dp.pretrain_hand --help`, `python -m iidx_dp.eval_hand_probes --help`,
+  and `python -m iidx_dp.eval_hand_retrieval --help`. Data check on IIDX DP train
   (fingerprint `22f5589bd125...`) has 1 TAP + HCN release conflict (chart 686,
   row 36, raw lane 14) and 0 tied timestamps; `HandSampler` rejects conflicts
   and tied spans with counted retries capped at 64 attempts. Keep the source
