@@ -55,6 +55,12 @@ class TestHandModel(unittest.TestCase):
                     actual = getattr(batch, name)
                     for row in (0, 1):
                         torch.testing.assert_close(actual[row, :len(expected)], expected)
+                if layers >= 2:
+                    for row in (0, 1):
+                        torch.testing.assert_close(batch.mid[row, :len(alone.mid[0])], alone.mid[0])
+                    self.assertEqual(batch.mid[0, 2:].count_nonzero(), 0)
+                else:
+                    self.assertIsNone(batch.mid)
                 self.assertEqual(batch.context[0, 2:].count_nonzero(), 0)
 
     def test_h3_masked_target_invariance_and_visible_duration_sensitivity(self):
@@ -65,7 +71,7 @@ class TestHandModel(unittest.TestCase):
         b = example([0, 100, 120, 420, 480, 500, 600], "timing", [0, 0, 1, 1, 1, 0, 0])
         out_a = model(collate_inputs([a.inputs]))
         out_b = model(collate_inputs([b.inputs]))
-        for name in ("local", "context", "tap_logits", "gap_logits"):
+        for name in ("local", "mid", "context", "tap_logits", "gap_logits"):
             torch.testing.assert_close(getattr(out_a, name), getattr(out_b, name), atol=0, rtol=0)
         # Changing the visible right anchor duration MUST change H3 outputs.
         c = example([0, 100, 150, 250, 300, 800, 900], "timing", [0, 0, 1, 1, 1, 0, 0])

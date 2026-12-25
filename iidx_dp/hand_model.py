@@ -60,6 +60,7 @@ class HandOutput:
     context: Tensor  # (B, L, C) after all conv and optional Transformer blocks
     tap_logits: Tensor  # (B, L, 8)
     gap_logits: Tensor | None  # (B, L-1), absent for H1
+    mid: Tensor | None = None  # (B, L, C) after Transformer block 0 when layers >= 2
 
 
 class _OrderAndVisibleTimeBias(nn.Module):
@@ -200,13 +201,16 @@ class HandModel(nn.Module):
             x = norm(x + F.gelu(update)).masked_fill(pad, 0)
             if i == 0:
                 local = x
+        mid = None
         if self.blocks:
             bias = self.attn_bias(batch.visible_times_ms, batch.time_visible)
-            for block in self.blocks:
+            for j, block in enumerate(self.blocks):
                 x = block(x, batch.valid, bias)
+                if j == 0 and len(self.blocks) >= 2:
+                    mid = x
             x = self.out_norm(x).masked_fill(pad, 0)
         gaps = None
         if self.timing is not None:
             pairs = torch.cat((x[:, :-1], x[:, 1:]), dim=-1)
             gaps = self.timing(pairs).squeeze(-1)
-        return HandOutput(local, x, self.placement(x), gaps)
+        return HandOutput(local, x, self.placement(x), gaps, mid)
