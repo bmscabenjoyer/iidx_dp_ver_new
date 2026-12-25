@@ -3,8 +3,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
+import pandas as pd
 import torch
 
 from iidx_dp.corpus import (
@@ -22,23 +24,29 @@ from iidx_dp.hand_model import HandModel
 from iidx_dp.hand_readout import (
     HOLD_AXIS_DIM,
     HandReadoutCalibrator,
+    _event_rate,
     extract_hand_sequences,
     factorized_hand_similarity,
     fit_hand_readout_from_corpus,
     hold_axis_features,
+    sample_train_unmasked_inputs,
     symmetric_maxsim,
 )
 from tests.test_pretrain import _write_synthetic_corpus
 
 
-def _make_inputs(lanes: np.ndarray, times: list[float]) -> HandInputs:
+def _make_inputs(
+    lanes: np.ndarray, times: list[float], start_ms: float = 0.0, end_ms: float | None = None
+) -> HandInputs:
     ms = np.asarray(times, dtype=np.float64)
     ev = ChartEvents(
         "syn", lanes, ms, ms / 400.0,
         np.array([0.0], dtype=np.float64), np.array([150.0], dtype=np.float64),
         np.zeros(RAW_DP_LANES, dtype=np.uint8),
     )
-    crop = extract_hand(ev, 0, 0.0, float(ms[-1]) + 100.0)
+    if end_ms is None:
+        end_ms = float(ms[-1]) + 100.0
+    crop = extract_hand(ev, 0, start_ms, end_ms)
     return mask_hand(crop, "placement", np.zeros(len(crop.taps), dtype=bool)).inputs
 
 
@@ -62,7 +70,7 @@ class TestHandReadout(unittest.TestCase):
         np.testing.assert_array_equal(f_cn, f_hcn)
         self.assertGreater(f_cn[0], 0.0)  # key_hold_row_ratio
         self.assertGreater(f_cn[1], 0.0)  # key_hold_with_tap_ratio
-        self.assertAlmostEqual(float(f_cn[4]), 1.0, places=5)  # full 800ms span held
+        self.assertAlmostEqual(float(f_cn[4]), 800 / 900, places=5)
 
         # BSS (single hold) vs MSS (chained junction end+start at row 2) on scratch lane 0.
         l_bss = np.zeros((5, RAW_DP_LANES), dtype=np.uint8)
@@ -134,12 +142,66 @@ class TestHandReadout(unittest.TestCase):
         self.assertAlmostEqual(symmetric_maxsim(const2, const3, window=3), 1.0, places=6)
         with self.assertRaisesRegex(ValueError, "token_mean"):
             symmetric_maxsim(const2, const3, token_mean=np.zeros(9), window=3)
-        # Short (<250ms) fully held passage must still report time fraction 1.0.
-        lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+
+    def test_silent_hold_occupancy(self):
+        for lane, expected in (
+            (1, [1, 0, 0, 1, 1, 0, 0, 0]),
+            (0, [0, 0, 0, 0, 0, 1, 0, 1]),
+        ):
+            lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+            kind = (2 if lane == 0 else 0) << HOLD_KIND_SHIFT
+            lanes[0, lane] = HOLD_START | kind
+            lanes[1, lane] = HOLD_END | kind
+            inputs = _make_inputs(lanes, [0, 500], 50, 450)
+            self.assertEqual(len(inputs.taps), 0)
+            np.testing.assert_array_equal(hold_axis_features(inputs), expected)
+
+    def test_short_window_and_boundary_intervals(self):
+        lanes = np.zeros((3, RAW_DP_LANES), dtype=np.uint8)
         lanes[0, 1] = HOLD_START
-        lanes[1, 1] = HOLD_END
-        short_f = hold_axis_features(_make_inputs(lanes, [0.0, 100.0]))
-        self.assertAlmostEqual(float(short_f[4]), 1.0, places=5)
+        lanes[1, 2] = TAP
+        lanes[2, 1] = HOLD_END
+        lanes[2, 0] = HOLD_START | (2 << HOLD_KIND_SHIFT)
+        times = [0, 50, 100]
+        full = hold_axis_features(_make_inputs(lanes, times, 0, 100))
+        self.assertEqual(full[4], 1.0)
+        self.assertAlmostEqual(float(full[2]), np.log1p(4.0), places=6)
+        partial = hold_axis_features(_make_inputs(lanes, times, 25, 225))
+        self.assertEqual(partial[4], 75 / 200)
+        self.assertEqual(partial[7], 125 / 200)
+
+    def test_interval_rate_is_independent_of_trill_length(self):
+        for n in (4, 12, 16):
+            lanes = np.zeros((n, RAW_DP_LANES), dtype=np.uint8)
+            lanes[::2, 1] = TAP
+            lanes[1::2, 2] = TAP
+            self.assertEqual(_event_rate(_make_inputs(lanes, list(range(0, n * 100, 100)))), 10.0)
+
+    def test_mid_requires_intermediate_transformer_output(self):
+        model = HandModel(timing=True, transformer_layers=0)
+        lanes = np.zeros((4, RAW_DP_LANES), dtype=np.uint8)
+        lanes[:, 1] = TAP
+        row = _make_inputs(lanes, [0, 100, 200, 300])
+        with self.assertRaisesRegex(ValueError, 'layer="mid" requires HandModel with transformer_layers >= 2'):
+            extract_hand_sequences(model, [row], layer="mid")
+        self.assertTrue(model.training)
+
+    def test_train_sampling_uses_positions_with_reordered_index(self):
+        corpus = Mock(spec=Corpus)
+        corpus.table.return_value = pd.DataFrame(
+            {"source": ["iidx_dp", "iidx_dp"], "level": [9, 12]}, index=[1, 0]
+        )
+        corpus.chart_indices.return_value = np.array([3, 7])
+        lanes = np.zeros((4, RAW_DP_LANES), dtype=np.uint8)
+        lanes[:, [1, 14]] = TAP
+        times = np.arange(4) * 100.0
+        corpus.events.return_value = ChartEvents(
+            "syn", lanes, times, times / 400, np.array([0.0]), np.array([150.0]),
+            np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        sample_train_unmasked_inputs(corpus, n_crops=1)
+        corpus.chart_indices.assert_called_once_with("train")
+        corpus.events.assert_called_once_with(7)
 
 
 if __name__ == "__main__":

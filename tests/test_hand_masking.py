@@ -26,6 +26,25 @@ class TestHandMasking(unittest.TestCase):
         for name, value in vars(a.inputs).items():
             np.testing.assert_array_equal(value, getattr(b.inputs, name), err_msg=name)
 
+    def test_silent_hand_preserves_entering_holds_and_window(self):
+        lanes = np.zeros((2, 16), dtype=np.uint8)
+        lanes[0, 14] = HOLD_START | (1 << HOLD_KIND_SHIFT)
+        lanes[0, 15] = HOLD_START | (2 << HOLD_KIND_SHIFT)
+        lanes[1, 1] = TAP
+        empty = chart([])
+        empty.active_at_start[14] = HOLD_ACTIVE | (1 << HOLD_KIND_SHIFT)
+        empty.active_at_start[15] = HOLD_ACTIVE | (2 << HOLD_KIND_SHIFT)
+        expected = np.zeros((8, 2), dtype=np.float32)
+        expected[1, 1] = expected[0, 0] = 1
+        for ev in (empty, chart([0], lanes[:1]), chart([0, 100], lanes)):
+            crop = extract_hand(ev, 1, 25.5, 150.75)
+            self.assertEqual(len(crop.taps), 0)
+            inputs = mask_hand(crop, "placement", np.zeros(0, dtype=bool)).inputs
+            for item in (crop, inputs):
+                self.assertEqual(item.duration_ms, 125.25)
+                self.assertEqual(item.active_hold_at_start.dtype, np.float32)
+                np.testing.assert_array_equal(item.active_hold_at_start, expected)
+
     def test_hidden_chord_and_hold_only_restart(self):
         def example(chord):
             lanes = np.zeros((5, 16), dtype=np.uint8)

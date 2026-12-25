@@ -1,6 +1,6 @@
 """Single-hand MAE crops. Only HandInputs may cross the encoder boundary."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -31,6 +31,10 @@ class TiedTimestampError(ValueError):
     """Non-increasing timestamps inside a masked timing span."""
 
 
+def _empty_hold_state() -> np.ndarray:
+    return np.zeros((HAND_LANES, 2), dtype=np.float32)
+
+
 @dataclass(frozen=True)
 class HandCrop:
     """Canonical lanes S, 1..7. Physical times are relative to the crop."""
@@ -38,6 +42,8 @@ class HandCrop:
     times_ms: np.ndarray  # (L,) float32
     taps: np.ndarray  # (L, 8) float32
     holds: np.ndarray  # (L, 8, 5) float32: in_std, in_alt, start_std, start_alt, end
+    active_hold_at_start: np.ndarray = field(default_factory=_empty_hold_state)  # (8, 2) std, alt
+    duration_ms: float = 0.0
 
 
 def extract_hand(ev: ChartEvents, side: int, start_ms: float, end_ms: float) -> HandCrop:
@@ -58,13 +64,6 @@ def extract_hand(ev: ChartEvents, side: int, start_ms: float, end_ms: float) -> 
             holding[col] = True
             open_kind[col] = (val & int(HOLD_KIND_MASK)) >> HOLD_KIND_SHIFT
 
-    if len(ev) == 0:
-        return HandCrop(
-            np.zeros((0,), dtype=np.float32),
-            np.zeros((0, HAND_LANES), dtype=np.float32),
-            np.zeros((0, HAND_LANES, HOLD_CHANNELS), dtype=np.float32),
-        )
-
     lo = int(np.searchsorted(ev.times_ms, start_ms, side="left"))
     hi = int(np.searchsorted(ev.times_ms, end_ms, side="left"))
 
@@ -79,23 +78,14 @@ def extract_hand(ev: ChartEvents, side: int, start_ms: float, end_ms: float) -> 
                     holding[col] = True
                     open_kind[col] = (val & int(HOLD_KIND_MASK)) >> HOLD_KIND_SHIFT
 
-    if hi <= lo:
-        return HandCrop(
-            np.zeros((0,), dtype=np.float32),
-            np.zeros((0, HAND_LANES), dtype=np.float32),
-            np.zeros((0, HAND_LANES, HOLD_CHANNELS), dtype=np.float32),
-        )
+    active_hold_at_start = _empty_hold_state()
+    for col in range(HAND_LANES):
+        if holding[col]:
+            active_hold_at_start[col, open_kind[col] & 1] = 1.0
 
     hand_slice = ev.lanes[lo:hi, cols]
     active_rows = np.flatnonzero(((hand_slice & (TAP | HOLD_START | HOLD_END)) != 0).any(axis=1))
     n = len(active_rows)
-    if n == 0:
-        return HandCrop(
-            np.zeros((0,), dtype=np.float32),
-            np.zeros((0, HAND_LANES), dtype=np.float32),
-            np.zeros((0, HAND_LANES, HOLD_CHANNELS), dtype=np.float32),
-        )
-
     rows = hand_slice[active_rows]
     times_ms = (ev.times_ms[lo:hi][active_rows] - start_ms).astype(np.float32)
     taps = ((rows & int(TAP)) != 0).astype(np.float32)
@@ -117,7 +107,7 @@ def extract_hand(ev: ChartEvents, side: int, start_ms: float, end_ms: float) -> 
                 holding[col] = True
                 open_kind[col] = k_new
 
-    return HandCrop(times_ms, taps, holds)
+    return HandCrop(times_ms, taps, holds, active_hold_at_start, float(end_ms - start_ms))
 
 
 @dataclass(frozen=True)
@@ -132,6 +122,8 @@ class HandInputs:
     visible_times_ms: np.ndarray  # (L,) float32 crop-relative ms where visible, else 0
     tap_hidden: np.ndarray  # (L,)
     time_hidden: np.ndarray  # (L,)
+    active_hold_at_start: np.ndarray = field(default_factory=_empty_hold_state)  # (8, 2) std, alt
+    duration_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -213,6 +205,7 @@ def mask_hand(crop: HandCrop, task: Task, hidden: np.ndarray) -> HandExample:
         span_dur[span.left + 1:right + 1, 0] = dur_feat
     visible_times = np.where(time_hidden, np.float32(0.0), crop.times_ms).astype(np.float32)
     inputs = HandInputs(
-        taps, crop.holds, gaps, valid, span_dur, visible_times, tap_hidden, time_hidden
+        taps, crop.holds, gaps, valid, span_dur, visible_times, tap_hidden, time_hidden,
+        crop.active_hold_at_start, crop.duration_ms,
     )
     return HandExample(inputs, crop.taps, available & tap_hidden[:, None], spans)

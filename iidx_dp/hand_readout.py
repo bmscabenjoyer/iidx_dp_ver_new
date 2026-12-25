@@ -51,8 +51,14 @@ def hold_axis_features(inputs: HandInputs) -> np.ndarray:
     scratch-hold reversal junctions (`end & start` on canonical lane 0).
     """
     n = len(inputs.taps)
+    entering = inputs.active_hold_at_start.any(axis=1)
     if n == 0:
-        return np.zeros((HOLD_AXIS_DIM,), dtype=np.float32)
+        key = entering[1:].any()
+        scratch = entering[0]
+        return np.array(
+            [key, 0, 0, entering[1:].sum(), key, scratch, 0, scratch],
+            dtype=np.float32,
+        )
 
     h = inputs.holds  # (L, 8, 5): [in_std, in_alt, start_std, start_alt, end]
     in_active = (h[..., 0] > 0.5) | (h[..., 1] > 0.5)
@@ -63,21 +69,28 @@ def hold_axis_features(inputs: HandInputs) -> np.ndarray:
     key_in = in_active[:, 1:]
     key_starts = starts[:, 1:]
     key_any = any_hold[:, 1:]
-    scr_in = in_active[:, 0]
     scr_starts = starts[:, 0]
     scr_ends = ends[:, 0]
     scr_any = any_hold[:, 0]
 
     has_tap = (inputs.taps > 0.5).any(axis=1)
     times = inputs.visible_times_ms.astype(np.float64)
-    elapsed_ms = float(times[-1] - times[0]) if n >= 2 else 0.0
-    dur_s = max(elapsed_ms, 250.0) / 1000.0
-    dt = np.diff(times) if n >= 2 else np.zeros((0,), dtype=np.float64)
+    if inputs.duration_ms > 0:
+        duration_ms = inputs.duration_ms
+    else:
+        # Older inputs describe only the interval between visible anchors.
+        times -= times[0]
+        duration_ms = times[-1]
+    dur_s = max(duration_ms, 250.0) / 1000.0
 
-    key_hold_ms = float(dt[key_in[1:].any(axis=1)].sum()) if n >= 2 else 0.0
-    scr_hold_ms = float(dt[scr_in[1:]].sum()) if n >= 2 else 0.0
-    key_frac = float(np.clip(key_hold_ms / elapsed_ms, 0.0, 1.0)) if elapsed_ms > 0.0 else 0.0
-    scr_frac = float(np.clip(scr_hold_ms / elapsed_ms, 0.0, 1.0)) if elapsed_ms > 0.0 else 0.0
+    # Each interior interval carries the state entering its right endpoint.
+    exiting = (in_active[-1] & ~ends[-1]) | starts[-1]
+    states = np.vstack((entering, in_active[1:], exiting))
+    dt = np.diff(times, prepend=0.0, append=duration_ms)
+    key_frac = scr_frac = 0.0
+    if duration_ms > 0:
+        key_frac = dt[states[:, 1:].any(axis=1)].sum() / duration_ms
+        scr_frac = dt[states[:, 0]].sum() / duration_ms
 
     return np.array(
         [
@@ -99,7 +112,7 @@ def _event_rate(inputs: HandInputs) -> float:
     if n < 2:
         return 0.0
     dur_s = max(float(inputs.visible_times_ms[-1] - inputs.visible_times_ms[0]) / 1000.0, 0.25)
-    return float(np.log1p(n / dur_s))
+    return (n - 1) / dur_s
 
 
 def _lane_histogram(inputs: HandInputs) -> np.ndarray:
@@ -147,9 +160,12 @@ def extract_hand_sequences(
             sub = rows[start : start + batch_size]
             batch = collate_inputs(sub, device)
             out = model(batch)
-            tensor = out.mid if (layer == "mid" and out.mid is not None) else (
-                out.local if layer == "local" else out.context
-            )
+            if layer == "mid":
+                if out.mid is None:
+                    raise ValueError('layer="mid" requires HandModel with transformer_layers >= 2')
+                tensor = out.mid
+            else:
+                tensor = out.local if layer == "local" else out.context
             arr = tensor.cpu().numpy().astype(np.float64)
             for i, row in enumerate(sub):
                 seqs.append(arr[i, : len(row.taps)])
@@ -203,7 +219,7 @@ class HandReadoutCalibrator:
         gram = lane_c.T @ lane_c + float(ridge_lambda) * len(lane_c) * np.eye(HAND_LANES)
         lane_proj = np.linalg.solve(gram, lane_c.T @ centered)
 
-        rates = np.array([_event_rate(r) for r in inputs], dtype=np.float64)
+        rates = np.log1p([_event_rate(r) for r in inputs])
         rate_mean = float(rates.mean())
         rate_std = float(max(rates.std(), 1e-6))
 
@@ -236,7 +252,7 @@ class HandReadoutCalibrator:
             vec = vec - self.resid_alpha * (lane_c @ self.lane_proj)
         vec = _l2_normalize(vec)
         if self.rate_weight > 0.0:
-            rates = np.array([_event_rate(r) for r in inputs], dtype=np.float64)
+            rates = np.log1p([_event_rate(r) for r in inputs])
             rate_col = ((rates - self.rate_mean) / self.rate_std)[:, None] * self.rate_weight
             vec = _l2_normalize(np.concatenate((vec, rate_col), axis=1))
 
@@ -345,7 +361,8 @@ def sample_train_unmasked_inputs(
 ) -> list[HandInputs]:
     """Sample unmasked IIDX DP10-12 train crops strictly from the `train` split."""
     table = corpus.table("train")
-    indices = table.index[(table.source == "iidx_dp") & table.level.isin([10, 11, 12])].to_numpy()
+    keep = (table.source == "iidx_dp") & table.level.isin([10, 11, 12])
+    indices = corpus.chart_indices("train")[keep.to_numpy()]
     if not len(indices):
         raise ValueError("no IIDX DP10-12 charts in train")
     rng = np.random.default_rng(seed)
