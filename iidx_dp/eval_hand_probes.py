@@ -25,9 +25,16 @@ from iidx_dp.corpus import (
     ChartEvents,
     Corpus,
 )
-from iidx_dp.hand_masking import HandInputs, TapConflictError, extract_hand, mask_hand
+from iidx_dp.hand_masking import HandInputs, extract_hand, mask_hand
 from iidx_dp.hand_model import HandModel, collate_inputs
-from iidx_dp.hand_sampling import CROP_MS
+from iidx_dp.hand_readout import (
+    DEFAULT_HOLD_WEIGHT,
+    HandReadoutCalibrator,
+    extract_hand_sequences,
+    factorized_hand_similarity,
+    fit_hand_readout_from_corpus,
+    sample_train_unmasked_inputs,
+)
 from iidx_dp.model import _masked_mean_max_pool
 
 
@@ -68,27 +75,25 @@ def _make_probe_inputs(
 
 
 def build_hand_observation_probes() -> list[HandProbeTriplet]:
-    """Build controlled one-hand probes matching docs/HAND_MAE_HANDOFF.md."""
+    """Build 6 controlled one-hand pattern probes matching docs/HAND_MAE_HANDOFF.md.
+
+    CN and HCN share identical physical hand motion and are merged for pattern
+    similarity (reserved for downstream difficulty), so hold evaluation focuses
+    on hold presence vs. tap-only without lane-shift confounds.
+    """
     probes: list[HandProbeTriplet] = []
 
-    # 1-2. Hold presence and CN vs HCN without lane-shift confounds.
+    # 1. Hold presence vs. tap-only without lane-shift confounds.
     t8 = [i * 200.0 for i in range(32)]
     base_notes = [(t, [5 if i % 2 == 0 else 7]) for i, t in enumerate(t8)]
     fast_notes = [(i * 190.0, [5 if i % 2 == 0 else 7]) for i in range(32)]
     tap_only = [(t, ([1, 5] if i % 8 == 0 else ([5] if i % 2 == 0 else [7]))) for i, t in enumerate(t8)]
     cn_holds = [(b, b + 6, 1, 0) for b in range(0, 32, 8)]
-    hcn_holds = [(b, b + 6, 1, 1) for b in range(0, 32, 8)]
     probes.append(HandProbeTriplet(
         "hold_cn_vs_tap_same_lanes",
         _make_probe_inputs(base_notes, bpm=150.0, holds=cn_holds),
         _make_probe_inputs(fast_notes, bpm=157.9, holds=cn_holds),
         _make_probe_inputs(tap_only, bpm=150.0),
-    ))
-    probes.append(HandProbeTriplet(
-        "hold_hcn_vs_cn_same_lanes",
-        _make_probe_inputs(base_notes, bpm=150.0, holds=hcn_holds),
-        _make_probe_inputs(fast_notes, bpm=157.9, holds=hcn_holds),
-        _make_probe_inputs(base_notes, bpm=150.0, holds=cn_holds),
     ))
 
     # 3. Shifted staircase (order preserved) vs reordered identical chords.
@@ -183,30 +188,7 @@ def fit_train_center(
     seed: int = 20261225,
 ) -> np.ndarray:
     """Fit mean vector strictly on unmasked IIDX DP10-12 train crops."""
-    table = corpus.table("train")
-    indices = table.index[(table.source == "iidx_dp") & table.level.isin([10, 11, 12])].to_numpy()
-    rng = np.random.default_rng(seed)
-    inputs: list[HandInputs] = []
-    attempts = 0
-    while len(inputs) < n_crops and attempts < n_crops * 16:
-        attempts += 1
-        ev = corpus.events(int(rng.choice(indices)))
-        if len(ev) == 0:
-            continue
-        first, last = float(ev.times_ms[0]), float(ev.times_ms[-1])
-        lo = max(0.0, first - 0.1 * CROP_MS)
-        hi = max(lo, last - 0.9 * CROP_MS)
-        start = 0.0 if last < CROP_MS else (float(rng.uniform(lo, hi)) if hi > lo else lo)
-        crop = extract_hand(ev, int(rng.integers(2)), start, start + CROP_MS)
-        if len(crop.taps) < 4:
-            continue
-        try:
-            ex = mask_hand(crop, "placement", np.zeros(len(crop.taps), dtype=bool))
-        except TapConflictError:
-            continue
-        inputs.append(ex.inputs)
-    if not inputs:
-        raise RuntimeError("No valid train crops available to fit center")
+    inputs = sample_train_unmasked_inputs(corpus, n_crops=n_crops, seed=seed)
     return encode_pooled_inputs(model, inputs, axis=axis).mean(axis=0, keepdims=True)
 
 
@@ -234,7 +216,39 @@ def evaluate_hand_probes(
         })
     return {
         "axis": axis,
+        "readout": "mean_max",
         "centered": center is not None,
+        "passed": sum(d["passed"] for d in details),
+        "total": len(details),
+        "mean_margin": float(np.mean([d["margin"] for d in details])),
+        "probes": details,
+    }
+
+
+def evaluate_hand_probes_factorized(
+    model: HandModel,
+    calibrator: HandReadoutCalibrator,
+    *,
+    hold_weight: float = DEFAULT_HOLD_WEIGHT,
+) -> dict:
+    """Score all 6 pattern probes using the factorized learned + explicit hold readout."""
+    probes = build_hand_observation_probes()
+    flat = [x for p in probes for x in (p.anchor, p.positive, p.negative)]
+    seqs = extract_hand_sequences(model, flat, layer=calibrator.layer)
+    axes = calibrator.transform(seqs, flat)
+    sim = factorized_hand_similarity(axes, axes, hold_weight=hold_weight)
+    details = []
+    for i, probe in enumerate(probes):
+        pv = float(sim[3 * i, 3 * i + 1])
+        nv = float(sim[3 * i, 3 * i + 2])
+        details.append({
+            "probe": probe.name, "pos": pv, "neg": nv,
+            "margin": pv - nv, "passed": bool(pv > nv),
+        })
+    return {
+        "layer": calibrator.layer,
+        "readout": calibrator.mode,
+        "hold_weight": hold_weight,
         "passed": sum(d["passed"] for d in details),
         "total": len(details),
         "mean_margin": float(np.mean([d["margin"] for d in details])),
@@ -245,9 +259,12 @@ def evaluate_hand_probes(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--corpus", type=Path, help="Optional corpus for train-only centering")
-    parser.add_argument("--center-crops", type=int, default=256)
-    parser.add_argument("--axis", choices=("local", "context"), default="context")
+    parser.add_argument("--corpus", type=Path, help="Corpus for train-only calibration")
+    parser.add_argument("--center-crops", type=int, default=512)
+    parser.add_argument("--readout", choices=("ms_rate_resid", "mean_std_delta", "mean_max"),
+                        default="ms_rate_resid")
+    parser.add_argument("--layer", choices=("local", "mid", "context"), default="mid")
+    parser.add_argument("--hold-weight", type=float, default=DEFAULT_HOLD_WEIGHT)
     args = parser.parse_args(argv)
 
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
@@ -258,11 +275,22 @@ def main(argv: list[str] | None = None) -> None:
         dropout=float(cfg.get("dropout", 0.0)),
     ).eval()
     model.load_state_dict(state["model"])
-    center = None
-    if args.corpus is not None:
+    if args.readout == "mean_max":
+        axis = "context" if args.layer == "mid" else args.layer
+        center = None
+        if args.corpus is not None:
+            corpus = Corpus.open(args.corpus, allow_test=False)
+            center = fit_train_center(model, corpus, axis=axis, n_crops=args.center_crops)
+        report = evaluate_hand_probes(model, axis=axis, center=center)
+    else:
+        if args.corpus is None:
+            parser.error(f"--readout {args.readout} requires --corpus for train-only calibration")
         corpus = Corpus.open(args.corpus, allow_test=False)
-        center = fit_train_center(model, corpus, axis=args.axis, n_crops=args.center_crops)
-    print(json.dumps(evaluate_hand_probes(model, axis=args.axis, center=center), indent=2))
+        cal = fit_hand_readout_from_corpus(
+            model, corpus, layer=args.layer, mode=args.readout, n_crops=args.center_crops
+        )
+        report = evaluate_hand_probes_factorized(model, cal, hold_weight=args.hold_weight)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
