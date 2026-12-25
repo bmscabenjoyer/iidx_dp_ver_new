@@ -11,7 +11,7 @@ from iidx_dp.dp_masking import (
     opposite_hold_occupancy,
     swap_dp_inputs,
 )
-from iidx_dp.hand_masking import extract_hand
+from iidx_dp.hand_masking import extract_hand, mask_hand
 
 SIDE_RAW = (np.arange(8, dtype=np.int64), np.arange(15, 7, -1, dtype=np.int64))
 
@@ -98,10 +98,44 @@ class TestDPMasking(unittest.TestCase):
             self.assertTrue(valid[~hidden].all())
             self.assertFalse(np.array_equal(a.target_hand.spans[0].shares, b.target_hand.spans[0].shares))
 
+    def test_hidden_hold_start_and_release_do_not_leak_to_opposite_hand(self):
+        for side in (0, 1):
+            for kind, t_pair in (("start", (150, 350)), ("release", (150, 350))):
+                results = []
+                for t_hidden in t_pair:
+                    if kind == "start":
+                        events = [
+                            (100, side, 1, TAP), (t_hidden, side, 2, HOLD_START), (500, side, 2, HOLD_END),
+                            (50, 1 - side, 1, TAP), (100, 1 - side, 1, TAP), (250, 1 - side, 1, TAP),
+                            (500, 1 - side, 1, TAP), (600, 1 - side, 1, TAP),
+                        ]
+                    else:
+                        events = [
+                            (100, side, 2, HOLD_START), (t_hidden, side, 2, HOLD_END), (500, side, 1, TAP),
+                            (50, 1 - side, 1, TAP), (100, 1 - side, 1, TAP), (250, 1 - side, 1, TAP),
+                            (500, 1 - side, 1, TAP), (600, 1 - side, 1, TAP),
+                        ]
+                    c1, c2 = extract_dp_window(make_chart(events), 0.0, 700.0)
+                    results.append(mask_dp(
+                        c1, c2, target_side=side, task="timing",
+                        mask=np.array([False, True, False]),
+                    ))
+                a, b = results
+                self.assertTrue(_dp_equal(a.inputs, b.inputs), (side, kind))
+                opp_occ = a.inputs.opp_hold_2p if side == 0 else a.inputs.opp_hold_1p
+                opp_val = a.inputs.opp_hold_valid_2p if side == 0 else a.inputs.opp_hold_valid_1p
+                # Opposite event at 250 ms lies inside hidden span (100, 500) -> invalid & zero.
+                np.testing.assert_array_equal(opp_val, [True, True, False, True, True])
+                self.assertEqual(opp_occ[2].sum(), 0.0)
+                self.assertFalse(np.array_equal(a.target_hand.spans[0].shares, b.target_hand.spans[0].shares))
+
     def test_opposite_hold_occupancy_edges(self):
+        def _as_inputs(crop):
+            return mask_hand(crop, "placement", np.zeros(len(crop.taps), dtype=bool)).inputs
+
         crop = extract_hand(make_chart([(100, 0, 1, HOLD_START), (300, 0, 1, HOLD_END)]), 0, 0.0, 600.0)
         q = np.array([50, 100, 200, 300, 350], dtype=np.float32)
-        occ, valid = opposite_hold_occupancy(crop, q, np.zeros(5, dtype=bool))
+        occ, valid = opposite_hold_occupancy(_as_inputs(crop), q, np.zeros(5, dtype=bool))
         self.assertTrue(valid.all())
         np.testing.assert_array_equal(occ[:, 1], [0.0, 1.0, 1.0, 1.0, 0.0])
         np.testing.assert_array_equal(occ.sum(axis=1), [0.0, 1.0, 1.0, 1.0, 0.0])
@@ -112,7 +146,7 @@ class TestDPMasking(unittest.TestCase):
             (500, 0, 1, HOLD_END),
         ]), 0, 0.0, 700.0)
         q2 = np.array([250, 300, 400, 500, 600], dtype=np.float32)
-        occ2, _ = opposite_hold_occupancy(restart, q2, np.zeros(5, dtype=bool))
+        occ2, _ = opposite_hold_occupancy(_as_inputs(restart), q2, np.zeros(5, dtype=bool))
         np.testing.assert_array_equal(occ2[:, 1], [1.0, 1.0, 1.0, 1.0, 0.0])
 
         active = np.zeros(16, dtype=np.uint8)
@@ -120,7 +154,7 @@ class TestDPMasking(unittest.TestCase):
         silent = extract_hand(make_chart([], active_at_start=active), 1, 0.0, 600.0)
         self.assertEqual(len(silent.times_ms), 0)
         q3 = np.array([0, 100, 250, 599], dtype=np.float32)
-        occ3, _ = opposite_hold_occupancy(silent, q3, np.zeros(4, dtype=bool))
+        occ3, _ = opposite_hold_occupancy(_as_inputs(silent), q3, np.zeros(4, dtype=bool))
         np.testing.assert_array_equal(occ3[:, 1], [1.0, 1.0, 1.0, 1.0])
         self.assertEqual(occ3[:, [0, 2, 3, 4, 5, 6, 7]].sum(), 0.0)
 

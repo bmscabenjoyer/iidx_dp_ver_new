@@ -57,14 +57,16 @@ def extract_dp_window(
 
 
 def opposite_hold_occupancy(
-    other_crop: HandCrop,
+    other_inputs: HandInputs,
     visible_times_ms: np.ndarray,
     time_hidden: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute binary 8-lane hold occupancy on `other_crop` at visible query times.
+    """Compute binary 8-lane hold occupancy on `other_inputs` at visible query times.
 
-    Zero-leakage invariant: rows with `time_hidden[i] == True` receive all-zero
-    occupancy and `opp_hold_valid[i] == False` without reading hidden timestamps.
+    Zero-leakage invariant: depends strictly on `other_inputs` (never raw hidden
+    timestamps). Rows with `time_hidden[i] == True`, or query timestamps strictly
+    inside a hidden timing span `(t_left, t_right)` of `other_inputs`, receive
+    all-zero occupancy and `opp_hold_valid[i] = False`.
     """
     n = len(visible_times_ms)
     if len(time_hidden) != n:
@@ -76,30 +78,73 @@ def opposite_hold_occupancy(
     if len(visible_idx) == 0:
         return opp_hold, opp_valid
 
+    # Build contiguous groups on `other_inputs`: visible rows and hidden timing spans.
+    other_times = other_inputs.visible_times_ms
+    other_hidden = other_inputs.time_hidden
+    other_holds = other_inputs.holds
+    n_other = len(other_times)
+
+    # Identify open intervals (t_left, t_right) where `other_inputs` has hidden times.
+    hidden_spans: list[tuple[float, float]] = []
+    idx_o = 0
+    while idx_o < n_other:
+        if not other_hidden[idx_o]:
+            idx_o += 1
+            continue
+        left = idx_o - 1
+        while idx_o < n_other and other_hidden[idx_o]:
+            idx_o += 1
+        right = idx_o
+        if left >= 0 and right < n_other:
+            hidden_spans.append((float(other_times[left]), float(other_times[right])))
+        else:
+            # Unbounded hidden timestamp cannot localize occupancy anywhere.
+            hidden_spans.append((-float("inf"), float("inf")))
+
     # Sort visible query timestamps so the single forward walk handles any order/ties.
     q_times = np.asarray(visible_times_ms, dtype=np.float32)[visible_idx]
     order = np.argsort(q_times, kind="mergesort")
     sorted_idx = visible_idx[order]
     sorted_t = q_times[order]
 
-    holding = (other_crop.active_hold_at_start.sum(axis=1) > 0.0).astype(bool)
-    other_times = other_crop.times_ms
-    other_holds = other_crop.holds
-    n_other = len(other_times)
+    holding = (other_inputs.active_hold_at_start.sum(axis=1) > 0.0).astype(bool)
 
-    # Track `j` = first event in `other_crop` with time >= current query time `t`.
+    def _apply_row(row_idx: int, state: np.ndarray) -> np.ndarray:
+        ends = other_holds[row_idx, :, 4] > 0.0
+        starts = (other_holds[row_idx, :, 2] > 0.0) | (other_holds[row_idx, :, 3] > 0.0)
+        return (state & ~ends) | starts
+
+    # Walk `other_inputs` events using visible timestamps only; hidden rows are applied
+    # atomically once the query timestamp reaches their right visible anchor `t_right`.
     j = 0
     for q_pos, t_val in zip(sorted_idx.tolist(), sorted_t.tolist()):
-        while j < n_other and float(other_times[j]) < t_val:
-            ends = other_holds[j, :, 4] > 0.0
-            starts = (other_holds[j, :, 2] > 0.0) | (other_holds[j, :, 3] > 0.0)
-            holding = (holding & ~ends) | starts
-            j += 1
+        if any(t_lo < t_val < t_hi for t_lo, t_hi in hidden_spans):
+            opp_valid[q_pos] = False
+            continue
+
+        while j < n_other:
+            if not other_hidden[j]:
+                if float(other_times[j]) < t_val:
+                    holding = _apply_row(j, holding)
+                    j += 1
+                    continue
+                break
+            # Hidden span [j..right-1]: find right visible anchor.
+            r = j
+            while r < n_other and other_hidden[r]:
+                r += 1
+            if r < n_other and float(other_times[r]) <= t_val:
+                # All hidden events strictly preceded t_right <= t_val; apply in order.
+                for h_idx in range(j, r):
+                    holding = _apply_row(h_idx, holding)
+                j = r
+                continue
+            break
 
         # Include holds active up to a release at `t_val` or starting at `t_val`.
         occ = holding.copy()
         k = j
-        while k < n_other and float(other_times[k]) == t_val:
+        while k < n_other and (not other_hidden[k]) and float(other_times[k]) == t_val:
             starts = (other_holds[k, :, 2] > 0.0) | (other_holds[k, :, 3] > 0.0)
             occ = occ | starts
             k += 1
@@ -145,10 +190,10 @@ def mask_dp(
         raise ValueError(f"unknown DP task: {task!r}")
 
     opp_1p, val_1p = opposite_hold_occupancy(
-        crop_2p, ex_1p.inputs.visible_times_ms, ex_1p.inputs.time_hidden
+        ex_2p.inputs, ex_1p.inputs.visible_times_ms, ex_1p.inputs.time_hidden
     )
     opp_2p, val_2p = opposite_hold_occupancy(
-        crop_1p, ex_2p.inputs.visible_times_ms, ex_2p.inputs.time_hidden
+        ex_1p.inputs, ex_2p.inputs.visible_times_ms, ex_2p.inputs.time_hidden
     )
     inputs = DPInputs(
         hand_1p=ex_1p.inputs,

@@ -82,6 +82,20 @@ class DPFusionTests(unittest.TestCase):
                         getattr(before, field.name), getattr(after, field.name)
                     ), field.name)
 
+        # Moving a hidden hold start on target_side must not leak through opposite-hand occupancy.
+        h_a, h_b = crop(100, 150, 500), crop(100, 350, 500)
+        for h in (h_a, h_b):
+            h.taps[1:] = 0
+            h.holds[1, 3, 2] = 1
+            h.holds[2, 3, 0] = 1
+            h.holds[2, 3, 4] = 1
+        opp = crop(100, 250, 500)
+        mask3 = np.array([False, True, False])
+        out_a = self.predict(mask_dp(h_a, opp, target_side=0, task="timing", mask=mask3).inputs)
+        out_b = self.predict(mask_dp(h_b, opp, target_side=0, task="timing", mask=mask3).inputs)
+        for field in fields(out_a):
+            self.assertTrue(torch.equal(getattr(out_a, field.name), getattr(out_b, field.name)), field.name)
+
     def test_opposite_notes_and_silent_holds_affect_target(self) -> None:
         changed = crop(100, 200, 318)
         changed.holds[:] = self.right.holds

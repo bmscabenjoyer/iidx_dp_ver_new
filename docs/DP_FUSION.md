@@ -20,7 +20,7 @@ Stage 2 fuses both hands directly in continuous physical `ms` on top of a **froz
   - Keep the exact `HandInputs` contract for each hand (`hand_1p`, `hand_2p`).
 - **Opposite-Hand Instantaneous Hold Occupancy (`opp_hold_1p: (L1, 8)`, `opp_hold_2p: (L2, 8)`):**
   - For each visible timestamp `t` on hand `s`, compute an 8-lane binary float32 vector indicating which canonical lanes on the opposite hand `1 - s` are actively held at `t` (starting from `other.active_hold_at_start`, active through `[start, end]`).
-  - **Strict zero-leakage rule:** Whenever `time_hidden[i]` is `True` on hand `s`, `opp_hold[i]` MUST be zeroed (`0.0`) and `opp_hold_valid[i] = False`, so opposite-hand hold transitions can never leak hidden timestamps.
+  - **Strict zero-leakage rule:** Opposite-hand occupancy is computed strictly from `other_inputs` (never raw hidden timestamps). Whenever `time_hidden[i]` is `True` on hand `s`, OR a visible timestamp on hand `s` falls strictly inside a hidden timing span `(t_left, t_right)` of the opposite hand, `opp_hold[i]` MUST be zeroed (`0.0`) and `opp_hold_valid[i] = False`.
 
 ## 3. Architecture (`iidx_dp/dp_model.py`)
 
