@@ -27,7 +27,7 @@ class HandSampler:
             raise ValueError("expected train or val")
         table = corpus.table(split)
         keep = (table.source == "iidx_dp") & table.level.isin([10, 11, 12])
-        indices = table.index[keep].to_numpy()
+        indices = corpus.chart_indices(split)[keep.to_numpy()]
         if only_hold_charts:
             hold_mask = int(HOLD_START | HOLD_END)
             indices = np.array([

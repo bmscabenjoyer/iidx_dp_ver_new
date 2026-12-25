@@ -54,15 +54,23 @@ def conflict_chart(chart_id="conflict"):
 class FakeCorpus:
     """Only implements the table(split)/events(idx) surface used by the sampler."""
 
-    def __init__(self, frame, charts):
+    def __init__(self, frame, charts, positions=None):
         self.frame = frame
         self.charts = charts
+        self.positions = (
+            np.arange(len(frame), dtype=np.int64)
+            if positions is None
+            else np.asarray(positions, dtype=np.int64)
+        )
         self.splits = []
         self.requested_indices = []
 
     def table(self, split):
         self.splits.append(split)
         return self.frame.copy()
+
+    def chart_indices(self, split):
+        return np.asarray(self.positions, dtype=np.int64)
 
     def events(self, idx):
         index = int(idx)
@@ -95,13 +103,13 @@ class TestHandSampling(unittest.TestCase):
             index=[101, 102, 103, 104, 105, 106, 107],
         )
         charts = {
-            101: dense_chart("keep-10"),
-            102: AssertionError("level 9 must not be sampled"),
-            103: AssertionError("non-iidx_dp source must not be sampled"),
-            104: dense_chart("keep-10b"),
-            105: dense_chart("keep-11"),
-            106: AssertionError("non-iidx_dp source must not be sampled"),
-            107: dense_chart("keep-12"),
+            0: dense_chart("keep-10"),
+            1: AssertionError("level 9 must not be sampled"),
+            2: AssertionError("non-iidx_dp source must not be sampled"),
+            3: dense_chart("keep-10b"),
+            4: dense_chart("keep-11"),
+            5: AssertionError("non-iidx_dp source must not be sampled"),
+            6: dense_chart("keep-12"),
         }
         corpus = FakeCorpus(frame, charts)
         sampler = HandSampler(corpus, "train", seed=7)
@@ -110,14 +118,14 @@ class TestHandSampling(unittest.TestCase):
             self.assertIsInstance(sampler.draw(task), HandExample)
         self.assertEqual(corpus.splits, ["train"])
         self.assertTrue(corpus.requested_indices)
-        self.assertTrue(set(corpus.requested_indices) <= {101, 104, 105, 107})
+        self.assertTrue(set(corpus.requested_indices) <= {0, 3, 4, 6})
 
     def test_same_seed_produces_deterministic_examples_and_masks(self):
         frame = pd.DataFrame(
             {"source": ["iidx_dp", "iidx_dp"], "level": [10, 12]},
             index=[2, 5],
         )
-        charts = {2: dense_chart("a"), 5: dense_chart("b")}
+        charts = {0: dense_chart("a"), 1: dense_chart("b")}
         first = HandSampler(FakeCorpus(frame, charts), "train", seed=123)
         second = HandSampler(FakeCorpus(frame, charts), "train", seed=123)
         tasks = ["placement", "timing", "placement", "timing", "timing"]
@@ -182,6 +190,32 @@ class TestHandSampling(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No usable"):
             tied_sampler.draw("timing")
         self.assertEqual(tied_sampler.counts["tied_ts"], MAX_ATTEMPTS)
+
+    def test_uses_positional_chart_indices_not_dataframe_index_labels(self):
+        frame = pd.DataFrame(
+            {"source": ["iidx_dp", "iidx_dp"], "level": [10, 11]},
+            index=[900, 901],
+        )
+
+        class PositionalCorpus(FakeCorpus):
+            def chart_indices(self, split):
+                return np.asarray(self.positions, dtype=np.int64)
+
+            def events(self, idx):
+                if int(idx) in (900, 901):
+                    raise AssertionError("dataframe index labels must not be sampled")
+                return super().events(idx)
+
+        charts = {
+            0: dense_chart("positional-0"),
+            1: dense_chart("positional-1"),
+        }
+        corpus = PositionalCorpus(frame, charts, positions=[0, 1])
+        sampler = HandSampler(corpus, "train", seed=11)
+        self.assertEqual(list(sampler.indices), [0, 1])
+        for _ in range(10):
+            self.assertIsInstance(sampler.draw("timing"), HandExample)
+        self.assertTrue(set(corpus.requested_indices) <= {0, 1})
 
 
 if __name__ == "__main__":
