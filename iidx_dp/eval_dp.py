@@ -100,7 +100,19 @@ def dp_async_validation_set(corpus: Corpus, size: int) -> list[DPExample]:
     return rows
 
 
-def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> dict:
+def _opp_hold_rows(rows: list[DPExample]) -> np.ndarray:
+    """Return boolean mask over scored placement rows where the opposite hand holds any lane."""
+    flags = []
+    for ex in rows:
+        target = _target(ex)
+        mask = target.score_lanes.any(axis=1)
+        if mask.any():
+            opp = ex.inputs.opp_hold_1p if ex.target_side == 0 else ex.inputs.opp_hold_2p
+            flags.append(opp[mask].any(axis=1))
+    return np.concatenate(flags) if flags else np.zeros(0, dtype=bool)
+
+
+def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> tuple[dict, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
     device = next(model.parameters()).device
     placement, spans = [], []
     for start in range(0, len(rows), batch_size):
@@ -121,6 +133,7 @@ def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> di
                 spans.append((scores.log_softmax(0).numpy(), span.shares, span.duration_ms))
 
     report = {}
+    arrays = None
     if placement:
         arrays = tuple(map(np.concatenate, zip(*placement)))
         report["placement"] = placement_metrics(*arrays)
@@ -131,7 +144,25 @@ def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> di
         report["irregular"] = timing_metrics(irregular) if irregular else None
         k1 = [s for s in spans if len(s[1]) == 2]
         report["timing_k1"] = timing_metrics(k1) if k1 else None
-    return report
+    return report, arrays
+
+
+def _hold_val_summary(
+    holds_report: dict,
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray],
+    opp_mask: np.ndarray,
+) -> dict:
+    scores, labels, eligible = arrays
+    return {
+        "placement": holds_report["placement"],
+        "with_hold": holds_report["with_hold"],
+        "with_hold_empty": holds_report["with_hold_empty"],
+        "with_hold_tap": holds_report["with_hold_tap"],
+        "with_opp_hold": (
+            placement_metrics(scores[opp_mask], labels[opp_mask], eligible[opp_mask])
+            if opp_mask.any() else None
+        ),
+    }
 
 
 @torch.inference_mode()
@@ -147,20 +178,20 @@ def evaluate_dp(
     training = model.training
     model.eval()
     try:
-        report = _metrics(model, rows, batch_size)
+        report, _ = _metrics(model, rows, batch_size)
         if hold_rows:
-            holds = _metrics(model, hold_rows, batch_size)
-            keys = ("with_hold", "with_hold_empty", "with_hold_tap")
-            if "placement" in holds:
-                report["hold_val"] = {k: holds[k] for k in keys}
+            holds, hold_arrays = _metrics(model, hold_rows, batch_size)
+            if hold_arrays is not None:
+                report["hold_val"] = _hold_val_summary(holds, hold_arrays, _opp_hold_rows(hold_rows))
         if async_rows:
-            subset = _metrics(model, async_rows, batch_size)
+            subset, _ = _metrics(model, async_rows, batch_size)
             report["async_val"] = {k: subset.get(k) for k in _ASYNC_KEYS}
         return report
     finally:
         model.train(training)
 
 
+@torch.inference_mode()
 def evaluate_frozen_h3_baseline(
     hand_encoder: HandModel,
     rows: list[DPExample],
@@ -170,10 +201,23 @@ def evaluate_frozen_h3_baseline(
     async_rows: list[DPExample] | None = None,
 ) -> dict:
     """Score H3 alone with identical target hands, timestamps and masks."""
-    report = evaluate(
-        hand_encoder, [_target(ex) for ex in rows], batch_size,
-        hold_rows=[_target(ex) for ex in hold_rows] if hold_rows else None,
-    )
+    from iidx_dp.eval_hand import _collect_predictions
+
+    report = evaluate(hand_encoder, [_target(ex) for ex in rows], batch_size)
+    if hold_rows:
+        device = next(hand_encoder.parameters()).device
+        training = hand_encoder.training
+        hand_encoder.eval()
+        try:
+            hold_pred, _ = _collect_predictions(
+                hand_encoder, [_target(ex) for ex in hold_rows], batch_size, device
+            )
+        finally:
+            hand_encoder.train(training)
+        if hold_pred:
+            arrays = tuple(map(np.concatenate, zip(*hold_pred)))
+            holds = {"placement": placement_metrics(*arrays), **_hold_breakdown(*arrays)}
+            report["hold_val"] = _hold_val_summary(holds, arrays, _opp_hold_rows(hold_rows))
     if async_rows:
         subset = evaluate(hand_encoder, [_target(ex) for ex in async_rows], batch_size)
         report["async_val"] = {k: subset.get(k) for k in _ASYNC_KEYS}

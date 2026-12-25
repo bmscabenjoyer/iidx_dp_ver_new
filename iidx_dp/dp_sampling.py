@@ -104,12 +104,14 @@ class DPSampler:
                     self.counts["unusable"] += 1
                     continue
             if require_async:
-                if len(crop_1p.times_ms) == 0 or len(crop_2p.times_ms) == 0:
+                t_in = example.inputs.hand_1p if target_side == 0 else example.inputs.hand_2p
+                o_in = example.inputs.hand_2p if target_side == 0 else example.inputs.hand_1p
+                t_vis = t_in.visible_times_ms[~t_in.time_hidden]
+                o_vis = o_in.visible_times_ms[~o_in.time_hidden]
+                if len(t_vis) == 0 or len(o_vis) == 0:
                     self.counts["unusable"] += 1
                     continue
-                target_times = target_crop.times_ms[:, None]
-                other_times = other_crop.times_ms[None, :]
-                nearest = np.abs(target_times - other_times).min(axis=1)
+                nearest = np.abs(t_vis[:, None] - o_vis[None, :]).min(axis=1)
                 if not bool((nearest > ASYNC_GAP_MS).any()):
                     self.counts["unusable"] += 1
                     continue

@@ -229,6 +229,15 @@ class TestDPSampling(unittest.TestCase):
             sync_sampler.draw("placement", require_async=True)
         self.assertEqual(sync_sampler.counts["unusable"], MAX_ATTEMPTS)
 
+        # Mixed chart where only the masked interior timestamp (100 ms) is async must be rejected.
+        lanes = np.zeros((3, 16), dtype=np.uint8)
+        lanes[[0, 1, 2], 1] = TAP
+        lanes[[0, 2], 14] = TAP
+        mixed_corpus = self._corpus([_chart("mixed", [0.0, 100.0, 200.0], lanes)])
+        mixed_sampler = DPSampler(mixed_corpus, "train", seed=0)
+        with self.assertRaisesRegex(RuntimeError, "No usable"):
+            mixed_sampler.draw("timing", require_async=True)
+
     def test_allows_silent_opposite_hand_when_async_not_required(self):
         corpus = self._corpus([_silent_chart("one_hand")])
         sampler = DPSampler(corpus, "train", seed=21)

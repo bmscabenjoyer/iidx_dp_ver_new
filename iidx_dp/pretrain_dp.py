@@ -76,14 +76,22 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     latest = args.out_dir / "latest.pt"
     best = args.out_dir / "best.pt"
-    if latest.exists() and not args.eval_only:
-        if not args.resume or args.resume.resolve() != latest.resolve():
-            raise FileExistsError(f"Use a fresh output directory or --resume {latest}")
+    if not args.eval_only:
+        h3_resolved = args.h3_checkpoint.resolve()
+        if h3_resolved in (latest.resolve(), best.resolve()):
+            raise ValueError("--out-dir would overwrite --h3-checkpoint")
+        if args.resume:
+            if latest.exists() and args.resume.resolve() != latest.resolve():
+                raise FileExistsError(f"Use a fresh output directory or --resume {latest}")
+        elif latest.exists() or best.exists():
+            raise FileExistsError(f"Output directory already contains checkpoints; use a fresh dir or --resume {latest}")
     torch.manual_seed(args.seed)
     if args.device == "cuda" and torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
     corpus = Corpus.open(args.corpus, allow_test=False)
     h3_model, h3_config = load_frozen_h3(args.h3_checkpoint, device=args.device)
+    if h3_config.get("fingerprint") != corpus.fingerprint:
+        raise ValueError("frozen H3 checkpoint corpus fingerprint does not match --corpus")
     model = DPFusionModel(
         h3_model, d_model=args.d_model, n_layers=args.n_layers, heads=args.heads,
         dropout=args.dropout, freeze_hand_encoder=True,

@@ -42,10 +42,14 @@ class TestDPTraining(unittest.TestCase):
             asynchronous[0]["split"] = split
             charts.append(asynchronous)
         self.corpus = _write_synthetic_corpus(self.root / "corpus", charts)
+        fingerprint = Corpus.open(self.corpus, allow_test=False).fingerprint
         torch.manual_seed(42)
         encoder = HandModel(timing=True, transformer_layers=2, dropout=0.1)
         self.h3 = self.root / "h3.pt"
-        config = {"variant": "H3", "transformer_layers": 2, "dropout": 0.1}
+        config = {
+            "variant": "H3", "transformer_layers": 2, "dropout": 0.1,
+            "fingerprint": fingerprint,
+        }
         torch.save({"model": encoder.state_dict(), "config": config}, self.h3)
 
     def model(self) -> DPFusionModel:
@@ -101,7 +105,25 @@ class TestDPTraining(unittest.TestCase):
         self.assertTrue(keys | {"hold_val", "async_val"} <= report.keys())
         for result in (report, baseline):
             self.assertEqual(result["async_val"].keys(), keys)
-            self.assertGreater(result["hold_val"]["with_hold"]["rows"], 0)
+            self.assertEqual(
+                result["hold_val"].keys(),
+                {"placement", "with_hold", "with_hold_empty", "with_hold_tap", "with_opp_hold"},
+            )
+            self.assertGreater(result["hold_val"]["placement"]["rows"], 0)
+            self.assertGreater(result["hold_val"]["with_opp_hold"]["rows"], 0)
+
+        # Tap-only target against continuously held opposite hand must still populate hold_val.
+        t_crop = crop(100, 200, 300, 400)
+        o_crop = crop()
+        o_crop.active_hold_at_start[2, 0] = 1
+        opp_only = [mask_dp(t_crop, o_crop, target_side=0, task="placement",
+                            mask=np.array([False, True, True, False]))]
+        dp_rep = evaluate_dp(model, rows, 2, hold_rows=opp_only)
+        h3_rep = evaluate_frozen_h3_baseline(model.hand_encoder, rows, 2, hold_rows=opp_only)
+        for res in (dp_rep, h3_rep):
+            self.assertIsNone(res["hold_val"]["with_hold"])
+            self.assertEqual(res["hold_val"]["placement"]["rows"], 2)
+            self.assertEqual(res["hold_val"]["with_opp_hold"]["rows"], 2)
         for key in ("placement", "timing"):
             self.assertEqual(report[key]["rows"], baseline[key]["rows"])
         model.eval()
@@ -149,3 +171,36 @@ class TestDPTraining(unittest.TestCase):
         self.assertEqual(before, [(p.stat().st_mtime_ns, p.read_bytes()) for p in paths])
         self.assertEqual(report.pop("frozen_h3_baseline"), records[0]["frozen_h3_baseline"])
         self.assertEqual(report, records[-1])
+
+    def test_fingerprint_and_checkpoint_collision_guards(self) -> None:
+        bad_h3 = self.root / "bad_h3.pt"
+        state = torch.load(self.h3, map_location="cpu", weights_only=True)
+        state["config"]["fingerprint"] = "deadbeef"
+        torch.save(state, bad_h3)
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            main([
+                "--corpus", str(self.corpus), "--device", "cpu",
+                "--h3-checkpoint", str(bad_h3), "--out-dir", str(self.root / "bad_out"),
+                "--steps", "1", "--batch-size", "2", "--val-crops", "1",
+            ])
+
+        collide_dir = self.root / "collide"
+        collide_dir.mkdir()
+        best_in = collide_dir / "best.pt"
+        best_in.write_bytes(self.h3.read_bytes())
+        with self.assertRaisesRegex(ValueError, "overwrite"):
+            main([
+                "--corpus", str(self.corpus), "--device", "cpu",
+                "--h3-checkpoint", str(best_in), "--out-dir", str(collide_dir),
+                "--steps", "1", "--batch-size", "2", "--val-crops", "1",
+            ])
+
+        stale_dir = self.root / "stale"
+        stale_dir.mkdir()
+        (stale_dir / "best.pt").write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            main([
+                "--corpus", str(self.corpus), "--device", "cpu",
+                "--h3-checkpoint", str(self.h3), "--out-dir", str(stale_dir),
+                "--steps", "1", "--batch-size", "2", "--val-crops", "1",
+            ])
