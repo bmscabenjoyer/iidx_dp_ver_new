@@ -1,24 +1,39 @@
 # Single-hand MAE implementation handoff
 
-## Resume here · 2026-12-25
+## Resume here · 2026-12-26
 
-On `exp/hand-event-mae` (from `exp/event-hybrid-mae` at `cb82ffb1bfb7`),
-H1/H2 pretraining and reconstruction evaluation are implemented.
-The [Stage 1 design](HAND_MAE.md) remains experimental. The grid baseline
-is unchanged. See [the experiment log](EXPERIMENTS.md) for the completed
-three-seed comparison. All six 10k checkpoints were verified on CPU.
+On `exp/hand-event-mae` (rebased cleanly onto `main` with all unused `event_*`
+files removed; prior snapshot tagged `archive/hand-mae-pre-rebase-fcc9550`),
+revised `H2` (CNN) and `H3` (CNN + 2-layer visible-time Transformer) pretraining,
+hold/k1 validation diagnostics, and frozen observation probes are implemented
+and verified across 3 seeds. The [Stage 1 design](HAND_MAE.md) remains
+experimental and the grid baseline on `main` is unchanged. See
+[the experiment log](EXPERIMENTS.md) (Run 8) for full 3-seed numbers.
 
-- 105 offline tests passed. Continuous and resumed CPU runs matched exactly.
-- Use `python -m iidx_dp.pretrain_hand --help`. Each validation writes
-  `latest.pt` and appends to `metrics.jsonl`. Resume with the same settings,
-  `--resume <path>/latest.pt` and a larger total `--steps`, or add `--eval-only`.
-- Checkpoints are under `runs/azure_run7_hand_mae/{h1,h2}/seed{42,43,44}/named-outputs/run_dir/`.
-  See `comparison.csv` in the run root. Next compare frozen pattern probes
-  against random features before blind evaluation.
-- Data check on IIDX DP train (fingerprint `22f5589bd125...`) found one
-  TAP + HCN release cell (chart index 686, row 36, raw lane 14). No tied
-  timestamps were found. `mask_hand` explicitly rejects conflicting crops.
-  The sampler counts rejections and caps retries at 64 attempts. Keep the source corpus unchanged.
+- 90 offline tests pass (`25` single-hand tests including balanced input norms,
+  zero-leakage `span_dur`/`visible_times_ms`, H3 visible-only attention bias,
+  padding/empty-crop invariance, exact H1/H2/H3 dropout resume, and 7-probe eval).
+- Key Run 8 fixes over Run 7: direct single-hand extraction (`5.3×` faster),
+  compact 5-channel holds (`0/40` dead channels), balanced input projections
+  (eliminating the `9.4×` scratch init spike), visible `span_dur` + `timing_weight=10`,
+  warmup + cosine LR (`schedule_steps` pinned), `best.pt` + full RNG resume,
+  and larger validation (`val_crops=256`, `hold_val_crops=64`).
+- Run 8 checkpoints are under `runs/azure_run8_hand_mae/{h2,h3}/seed{42,43,44}/named-outputs/run_dir/`
+  (`best.pt`, `latest.pt`, `metrics.jsonl`; all 6 verified on CPU within `7.6e-6 ms`).
+  `H3` strongly outperformed `H2` on every reconstruction metric (`key_ap 0.5175`
+  vs. `0.4070`, `exact 22.34%` vs. `12.94%`, `hold_val key_ap 0.3941` vs. `0.2692`,
+  `timing MAE 53.47 ms` vs. `59.90 ms`, `k=1 MAE 31.12 ms` vs. uniform `40.99 ms`),
+  while raw `mean_max` frozen probes remained flat (`16/21` `Obs7`, `12/27` Tier 1
+  centered) despite strong margin gains on order/trill/axis probes.
+- Next step: run offline readout diagnostics on frozen `H3` (`local` vs. `context`,
+  `mean_std + event_rate` pooling, real `val` 1H retrieval & blind A/B check)
+  before deciding on hold auxiliary targets or Stage 2 DP fusion.
+- Use `python -m iidx_dp.pretrain_hand --help` and
+  `python -m iidx_dp.eval_hand_probes --help`. Data check on IIDX DP train
+  (fingerprint `22f5589bd125...`) has 1 TAP + HCN release conflict (chart 686,
+  row 36, raw lane 14) and 0 tied timestamps; `HandSampler` rejects conflicts
+  and tied spans with counted retries capped at 64 attempts. Keep the source
+  corpus unchanged.
 
 ```bash
 git status -sb

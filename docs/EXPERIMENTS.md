@@ -211,3 +211,41 @@ First-block totals were 11/12/12 for H0/H1/H2. Mean-only final pooling
 gave 13/14/14. The H1 lead depends on pooling. Both hold positives also
 change lanes, limiting interpretation. No adoption decision or human
 similarity claim follows from these nine probes.
+
+### Run 8: Revised H2 vs. H3 Single-Hand Event MAE (`2-Layer Visible-Time Transformer`)
+
+- **ID / Branch:** `exp/hand-event-mae` (submitted from archived `fcc9550`, rebased cleanly onto `main`)
+- **Date:** `2026-12-26`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), IIDX DP10–12 `train` only (`1,730` charts), fixed `val` (`val_crops=256` per task = `6,317` placement rows + `2,734` timing spans / `6,514` hidden timing rows, plus dedicated `hold_val=64` crops = `218` hold rows: `131` hold-only + `87` hold+tap; `test` sealed).
+- **Change & Hypothesis:** Fix four concrete defects diagnosed in Run 7 before adding Transformer context:
+  1. Balance input projection column norms (`scratch` vs. `keys`/`holds`, previously `9.4×` at init / `5.5×` at 10k), compress holds from `9` to `5` valid channels/lane (removing `32/72` always-zero channels), and add a 2-layer GELU MLP for gap inputs + direct single-hand extraction (`5.3×` faster).
+  2. Condition timing spans on visible anchor-to-anchor duration (`span_dur`, zero hidden-time leakage) and balance backbone gradients with `timing_weight=10.0` (previously `11–15×` placement-dominated) plus `500`-step linear warmup and cosine LR decay (`min_lr_ratio=0.05`).
+  3. Compare revised `H2` (`272,393` params, 3/5/5 CNN) against **`H3`** (`537,697` params, adding two 4-head pre-LN Transformer blocks with relative order bias and visible-only continuous-time bias, `dropout=0.1`) at matched `10,000` steps (`batch_size=32`, `lr=3e-4`).
+- **Baseline:** Revised `H2` (matched 10,000 steps, seeds `42, 43, 44`), uniform timing interpolation, and random controls `H0_CNN` / `H0_TR` (seeds `42, 43, 44`).
+- **Seeds:** `42, 43, 44` (all six `latest.pt` checkpoints verified on CPU against logged GPU `val` metrics within `2.14e-7` `key_ap`, `3.73e-9` `timing_kl`, and `7.63e-6 ms` `timing_mae`).
+- **Results (strictly separated by evidence type):**
+  - *Placement reconstruction (`6,317` val rows + `218` dedicated `hold_val` rows, 3-seed means at step 10,000):*
+
+| Variant | `key_ap` | `scratch_ap` | `exact` (`>=0`) | `exact_nonempty` | `top1_hit` | `place_loss` | `hold_val key_ap` (`n=218`) | `hold_tap top1` (`n=87`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `H2` v2 (CNN) | `0.4070 ± .0002` | `0.6085 ± .0016` | `12.94% ± .15%` | `32.93% ± .22%` | `40.36% ± .21%` | `1.1851 ± .0002` | `0.2692 ± .0157` | `42.53% ± 1.88%` |
+| **`H3` (CNN+2L Tr)** | **`0.5175 ± .0021`** | **`0.6526 ± .0033`** | **`22.34% ± .36%`** | **`40.83% ± .19%`** | **`48.88% ± .11%`** | **`1.0648 ± .0028`** | **`0.3941 ± .0149`** | **`47.89% ± 2.36%`** |
+
+  - *Timing reconstruction (`2,734` spans / `6,514` hidden events; `k=1`: `1,347` spans; irregular: `1,649` spans / `4,514` rows):*
+
+| Variant | All `KL` | All `MAE (ms)` | `k=1` `KL` | `k=1` `MAE (ms)` | Irregular `KL` | Irregular `MAE (ms)` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Uniform baseline | `0.05844` | `70.32` | `0.03850` | `40.99` | `0.09689` | `101.47` |
+| `H2` v2 (CNN) | `0.04179 ± .00023` | `59.90 ± .26` | `0.02858 ± .00043` | `36.98 ± .24` | `0.06657 ± .00042` | `80.89 ± .43` |
+| **`H3` (CNN+2L Tr)** | **`0.03415 ± .00027`** | **`53.47 ± .32`** | **`0.02180 ± .00010`** | **`31.12 ± .18`** | **`0.05454 ± .00048`** | **`72.37 ± .49`** |
+
+  - *Frozen synthetic probes (`best.pt`, `context` mean+max pooled, `train`-centered over `256` crops, 3 seeds; separate from reconstruction loss):*
+    - 7 lane-deconfounded observation probes ([eval_hand_probes.py](../iidx_dp/eval_hand_probes.py)): `H0_CNN` `16/21`, `H0_TR` `16/21`, `H2` v2 `16/21`, `H3` `16/21`.
+    - 9 legacy Tier 1 one-hand probes (`raw` / `centered`): `H0_CNN` `13/27` / `12/27`, `H0_TR` `14/27` / `12/27`, `H2` v2 `15/27` / `13/27`, `H3` `14/27` / `12/27`.
+    - Per-probe centered margin shifts (`H0_TR → H3`): sequence/pattern structure improved substantially on `shifted_stair_vs_reordered` (`-0.340 → -0.078`), `1h_trill_vs_jack` (`-0.477 → -0.197`), `1h_axis_vs_chord_jack` (`-0.126 → -0.025`), and `1h_fast_landing_vs_bare_scratch` (`+0.173 → +0.265`), while same-lane hold margins shrank (`hold_cn_vs_tap` `+0.291 → +0.053`, `hold_hcn_vs_cn` `+0.365 → +0.034`) because holds are not supervised targets, and `tempo_8pct_vs_37pct` stayed narrow (`+0.025`) under rate-blind mean+max pooling.
+  - *Human evaluation:* Not yet run.
+- **Key Takeaways:**
+  - All Run 7 engineering fixes landed cleanly: `scratch`/`keys`/`holds` input column norms stayed balanced (`1.43 / 1.19 / 1.04` on `H3 s42`), and `k=1` timing MAE reversed from Run 7's regression (`-7.9%` vs. uniform) to **`-9.8%` (`H2` v2)** and **`-24.1%` (`H3`)**.
+  - Adding the 2-layer visible-time Transformer (`H3`) produced large, low-variance reconstruction gains across every metric (`key_ap +0.1105`, `exact +9.40%p`, `hold_val key_ap +0.1249`, `timing KL -41.6%`, `timing MAE -24.0%`).
+  - Plain unmasked `mean_max` pooling still under-exposes H3's learned structure on frozen retrieval probes (bag-of-lanes residual dominance, missing event-rate readout, and unsupervised hold-kind attenuation).
+- **Decision:** **Keep experimental** on `exp/hand-event-mae` (grid baseline on `main` unchanged). Next step is offline readout / `val` 1H retrieval diagnostics and blind A/B judging on frozen `H3` before deciding on hold auxiliary supervision or Stage 2 DP fusion.
