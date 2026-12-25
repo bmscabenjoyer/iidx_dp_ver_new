@@ -291,3 +291,43 @@ similarity claim follows from these nine probes.
   - Candidate audit revealed why `Run 3 grid 1H` lost decisively: its `10 ms` grid `rhythm` channels caused strong BPM lock-in (`32/40` candidates within `±0.5 BPM` of query vs. `1/40` for `H3`), leading to large density mismatch (`event-count MAE 11.85` vs. `4.55` for `H3`) and missed holds (`3/14` vs. `14/14`).
   - Note: Because `Run 3 grid 1H` was weakened by BPM-channel lock-in, this win validates `H3 + hold axis` over the adopted 1H grid baseline for this evaluator, while isolating Stage 1 MAE pretraining vs. readout (`H3` vs. `H0_TR`) remains an optional future sanity check.
 - **Decision:** Proceed to **Stage 2 Event-Based Two-Hand DP Fusion** on a new branch `exp/dp-event-fusion` (frozen `H3` + Dual-Stream Interleaved continuous-`ms` 2H Fusion Transformer, verified across 3 seeds before any joint fine-tuning or `main` adoption).
+
+### Run 9 — Stage 2 Event-Based Two-Hand DP Fusion (`exp/dp-event-fusion` @ `a332c46`, 2026-12-26)
+
+- **Hypothesis:** Adding a swap-equivariant Dual-Stream Interleaved continuous-`ms` 2H Fusion Transformer (`3L / 6H`, `d_model=192`, `1,019,091` trainable params) with opposite-hand instantaneous hold occupancy and multi-scale `18 / 50 / 250 ms` cross-hand attention over **frozen Stage 1 `H3`** (`537,697` params) will (1) beat frozen `H3` alone on `val` placement, cross-hand hold, async (`>18 ms`), and cross-hand physical timing reconstruction (Gate 1), and (2) beat `H3`-only symmetric 2H, `H3 + explicit`, and matched untrained random-DP controls on full-`val` 2H retrieval with exact `1P↔2P` mirror invariance (Gate 2).
+- **Setup:** Corpus `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`, IIDX DP10–12 `train`/`val` only, `test` sealed); 3 paired seeds (`42, 43, 44` paired with Run 8 `H3 best.pt` seeds `42, 43, 44`); `10,000` steps, `batch_size=32`, AdamW `lr=3e-4` (warmup `500` + cosine `min_lr_ratio=0.05`), `timing_weight=10.0`, `dropout=0.1`; fixed `val` masks (`DP_VAL_SEED=20261226`: `256` crops/task, `64` hold crops, `64` async crops/task). Output checkpoints saved under `runs/azure_run9_dp_fusion/seed{42,43,44}/named-outputs/run_dir/` (best steps: `10000 / 10000 / 9500`; `seed42 best.pt` CPU parity verified: `val_objective 0.6454`).
+- **Gate 1 — Reconstruction on fixed `val` masks (3-seed mean ± std; Stage 2 `best.pt` vs. Frozen `H3` alone on identical target hands):**
+
+| Metric | Frozen `H3` alone | **Stage 2 DP (`best.pt`)** | Delta (`best - H3`) |
+| --- | ---: | ---: | ---: |
+| `val` `key_ap` | `0.5350 ± .0018` | **`0.5586 ± .0052`** | **`+0.0236`** |
+| `val` `scratch_ap` | `0.6340 ± .0004` | **`0.7095 ± .0209`** | **`+0.0755`** |
+| `val` `exact` | `23.24% ± .37%` | **`26.04% ± .63%`** | **`+2.80%p`** |
+| `val` `place_loss` | `1.0297 ± .0024` | **`0.9927 ± .0072`** | **`-0.0370`** |
+| `hold_val` `with_hold key_ap` | `0.4193 ± .0340` | **`0.4598 ± .0247`** | **`+0.0405`** |
+| `hold_val` `with_opp_hold key_ap` | `0.5190 ± .0121` | **`0.5541 ± .0071`** | **`+0.0351`** |
+| `async_val` `key_ap` / `exact` | `0.4935` / `17.95%` | **`0.5239`** / **`21.08%`** | **`+0.0304`** / **`+3.13%p`** |
+| `timing` `KL` / `MAE (ms)` (uniform `65.45`) | `0.0336` / `50.33` | **`0.0310`** / **`48.22`** | **`-0.0025`** / **`-2.11 ms`** |
+| `timing_k1` `KL` / `MAE (ms)` | `0.0230` / `33.11` | **`0.0204`** / **`30.58`** | **`-0.0026`** / **`-2.53 ms`** |
+| `irregular` `KL` / `MAE (ms)` | `0.0569` / `70.38` | **`0.0526`** / **`67.44`** | **`-0.0043`** / **`-2.94 ms`** |
+| `async_val` `timing MAE (ms)` | `55.46 ± 1.04` | **`52.80 ± 1.34`** | **`-2.66 ms`** |
+
+- **Gate 2 — Controlled 2H Probes (`iidx_dp.eval_dp_probes`) & Full-`val` 2H Retrieval (`iidx_dp.eval_dp_retrieval`, 3 seeds `42/43/44`):**
+  - *Scope:* All `375` `iidx_dp` `val` charts (`14,969` 4-bar 2H passages = `2,265` hold + `12,704` no-hold, `14,799` async; **`14,918` eligible queries** = `2,259` hold + `12,659` no-hold, `14,748` async; tempo-controlled `|Δlog BPM| <= 0.10`, song-aware negatives, average tie rank, train-only `512`-crop calibration, `test` sealed).
+  - *Exact single-pass mirror invariance:* `mirror_min_cos = 1.000000` on every axis (`hand_pattern`, `dp_coord`, `dp_explicit`, `factorized`) across all 3 seeds.
+
+| Model / Method (3 seeds) | `DPProbes5` | All (`14,918`) MRR / R@1 | Hold (`2,259`) MRR / R@1 | No-Hold (`12,659`) MRR / R@1 | Async (`14,748`) MRR |
+| --- | :---: | :---: | :---: | :---: | ---: |
+| `dp_explicit_only` (24-dim event-native, no BPM) | `12/15` (`+0.608`) | `0.2725` / `0.1925` | `0.4550` / `0.3612` | `0.2400` / `0.1623` | `0.2690` |
+| `hand_only` (Stage 1 `H3` symmetric 2H) | `8/15` (`+0.072`) | `0.4591 ± .0072` / `0.3803` | `0.4696 ± .0096` / `0.3903` | `0.4572 ± .0070` / `0.3785` | `0.4573` |
+| `hand_plus_explicit` (`H3 + 24d`, no Stage 2) | — | `0.4622 ± .0065` / `0.3836` | `0.5624 ± .0051` / `0.4804` | `0.4443 ± .0068` / `0.3664` | `0.4606` |
+| Random 2H (`mid`) `dp_coord_only` | `8/15` (`+0.060`) | `0.4354 ± .0025` / `0.3611` | `0.4192 ± .0022` / `0.3431` | `0.4383 ± .0033` / `0.3643` | `0.4336` |
+| Random 2H (`mid`) `factorized` | `15/15` (`+0.202`) | `0.4844 ± .0050` / `0.4051` | `0.5689 ± .0019` / `0.4837` | `0.4694 ± .0056` / `0.3910` | `0.4829` |
+| Stage 2 (`mid`) `dp_coord_only` | `9/15` (`+0.025`) | `0.4565 ± .0037` / `0.3808` | `0.4400 ± .0063` / `0.3597` | `0.4594 ± .0036` / `0.3845` | `0.4547` |
+| Stage 2 (`mid`) `factorized` | `15/15` (`+0.190`) | `0.5006 ± .0039` / `0.4234` | `0.5818 ± .0044` / `0.4987` | `0.4861 ± .0039` / `0.4100` | `0.4992` |
+| **Stage 2 (`final`) `dp_coord_only`** | **`9/15` (`+0.031`)** | **`0.4583 ± .0015` / `0.3824`** | **`0.4401 ± .0023` / `0.3631`** | **`0.4615 ± .0016` / `0.3858`** | **`0.4564`** |
+| **Stage 2 (`final`) `factorized`** | **`15/15` (`+0.192`)** | **`0.5022 ± .0029` / `0.4243`** | **`0.5828 ± .0015` / `0.4990`** | **`0.4879 ± .0033` / `0.4109`** | **`0.5008`** |
+
+- **Takeaways & Decision:**
+  - **Gate 1 & Gate 2 passed cleanly across 3 seeds:** Trained Stage 2 `DPFusionModel` (`final`) beat frozen `H3` on every reconstruction metric (notably `scratch_ap +0.0755`, `hold_val with_hold +0.0405`, `with_opp_hold +0.0351`, `async_val +0.0304`, `timing MAE -2.11 to -2.94 ms`), improved `dp_coord_only` retrieval by `+0.0229` MRR over random-2H (`0.4354 → 0.4583`), and lifted `factorized` 2H retrieval to **`0.5022 ± .0029`** (`+0.0431` over `hand_only`, `+0.0400` over `hand_plus_explicit`, `+0.0178` over random-DP `factorized`, with `15/15` on `DPProbes5` and exact `1.0000` mirror invariance).
+  - **Keep experimental** on `exp/dp-event-fusion` until **Gate 3 (Tier 3 blind 2H SVG A/B on physical `ms` axis: Stage 2 Event DP `final factorized` vs. adopted `Run 3` grid 2H)** validates real human two-hand play-feel.
