@@ -20,6 +20,14 @@ Record confirmed decisions here so future sessions do not re-litigate settled ch
 | 2026-12-24 | Adopt full-`train`-fitted mean-centering (`AxisCenterCalibrator`, saved as `axis_calibrator.npz`) for learned retrieval axes (`local_cnn`, `context_tr`) alongside full-`train` z-scored `explicit` descriptors, and evaluate Tier 2 with song-aware negatives (`~same_song`), a 2-feature `tempo_density` baseline, and a matched `B1+center` control. | Phase 1 audit fixed biased `prefix-200` (☆10-only) calibration and same-song sibling negatives (`70.8%` of `iidx_dp` `val` queries). Under the corrected protocol (`35,628` `train` passages), `Run 3` single learned axes beat `B1+center`, `tempo_density`, and `B0` on `iidx_dp` (`2H context_tr` `0.6348` vs. `B1+center` `0.5888`, `tempo_density` `0.4841`, `B0` `0.4474`), while `B1+center` `combined` (`0.7401` `iidx_dp`, `0.9103` `bms_delta`) nearly matches/beats `Run 3 combined` (`0.7500` / `0.9029`)—confirming Tier 2 `combined` MRR is a fingerprinting-prone regression floor and gating retrieval adoption on Tier 3 blind human A/B judging. |
 | 2026-12-24 | Reject self-augmented Stage 2 instance-discrimination contrastive fine-tuning (`exp/stage2-contrastive`); keep `Stage 1 MAE + train-fitted mean-centering` as the active retrieval model on `main`. | 3-seed Run 4 (`2,000` steps, Choice B InfoNCE + 100%-frequency gated `1H-MIRROR` hinge) converged on contrastive loss but collapsed `2H context_tr` effective rank (`15.3 → 6.1`), regressed Tier 1 (`1H local_cnn` `0.8148 → 0.5926`), and halved Tier 2 `val` `combined` MRR (`iidx_dp` `0.6684 → 0.3459`, `bms_delta` `0.8466 → 0.5512`) below `explicit` alone. Archived on `exp/stage2-contrastive`; see [EXPERIMENTS.md](EXPERIMENTS.md). |
 
+## Single-hand research direction (2026-12-25)
+
+Start with IIDX DP hands independently before DP fusion. Keep event order
+and count visible, reconstruct tap placement or physical timing, and retain
+hold context without hold targets. Defer motor-load modeling. The grid model
+remains adopted. See the [experiment design](HAND_MAE.md) and
+[implementation handoff](HAND_MAE_HANDOFF.md).
+
 ## Carried-Over User Play-Feel Notes (Reference, Single Player)
 
 These preferences were stated by the user during `iidx_dp_production` work. They describe **one player's feel** and can be refined with new human judgments:
