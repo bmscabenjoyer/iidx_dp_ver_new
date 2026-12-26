@@ -266,6 +266,27 @@ class TestRenderDifficultyReport(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0]["chart_id"], "labeled")
 
+    def test_report_rejects_missing_or_short_duration_s(self) -> None:
+        corpus = _FakeCorpus(
+            "a" * 64,
+            _rows((0, "c0", "g0", "train", 12)),
+        )
+        good = _chart_entry(0, "c0", "g0", t=1)
+
+        missing = _chart_entry(0, "c0", "g0", t=1)
+        missing.pop("duration_s")
+        with self.assertRaisesRegex(ValueError, "Report timeline length mismatch"):
+            self._run_build(_payload([missing]), corpus)
+
+        short = _chart_entry(0, "c0", "g0", t=1)
+        short["duration_s"] = [1.0, 2.0]
+        with self.assertRaisesRegex(ValueError, "Report timeline length mismatch"):
+            self._run_build(_payload([short]), corpus)
+
+        html_text = self._run_build(_payload([good]), corpus)
+        self.assertIn("<!doctype html>", html_text)
+        self.assertEqual(corpus.events_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

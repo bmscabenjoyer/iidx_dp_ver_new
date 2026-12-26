@@ -153,6 +153,7 @@ def _validate_report_provenance(payload: dict, corpus: Corpus) -> None:
         "subunit_start_ms",
         "subunit_end_ms",
         "n_judged",
+        "duration_s",
         "hcn_lane_s",
         "cn_lane_s",
         "is_rest",
