@@ -21,7 +21,7 @@ from iidx_dp.dp_search_server import render_passage_ms_svg
 
 
 def _select_representative_charts(charts: list[dict], max_charts: int) -> list[dict]:
-    """Pick diverse charts: largest |HC-EC| gaps, highest HCN, largest errors, and median cases."""
+    """Pick diverse charts without fabricating missing ratings as zero."""
     if max_charts <= 0 or len(charts) <= max_charts:
         return charts
     chosen_ids: set[str] = set()
@@ -29,50 +29,180 @@ def _select_representative_charts(charts: list[dict], max_charts: int) -> list[d
 
     def _add(sub: list[dict], k: int) -> None:
         for ch in sub:
-            if len(selected) >= max_charts:
+            if len(selected) >= max_charts or k <= 0:
                 return
             if ch["chart_id"] not in chosen_ids:
                 chosen_ids.add(ch["chart_id"])
                 selected.append(ch)
                 k -= 1
-                if k <= 0:
-                    return
+
+    def _has_gap_label(ch: dict) -> bool:
+        labels = ch.get("labels") or {}
+        return labels.get("hc") is not None and labels.get("ec") is not None
 
     # 1. Largest actual HC - EC gaps (early/local burst vs easy clear).
+    gap_charts = [ch for ch in charts if _has_gap_label(ch)]
     _add(
         sorted(
-            charts,
-            key=lambda c: -((c["labels"]["hc"] or 0.0) - (c["labels"]["ec"] or 0.0)),
+            gap_charts,
+            key=lambda c: -(
+                float(c["labels"]["hc"]) - float(c["labels"]["ec"])
+            ),
         ),
         max(1, max_charts // 4),
     )
     # 2. Smallest actual HC - EC gaps (ending-heavy / sustained charts).
     _add(
         sorted(
-            charts,
-            key=lambda c: ((c["labels"]["hc"] or 0.0) - (c["labels"]["ec"] or 0.0)),
+            gap_charts,
+            key=lambda c: (
+                float(c["labels"]["hc"]) - float(c["labels"]["ec"])
+            ),
         ),
         max(1, max_charts // 5),
     )
     # 3. Highest HCN exposure charts.
     _add(
-        sorted(charts, key=lambda c: -sum(c["hcn_lane_s"])),
-        max(1, max_charts // 5),
-    )
-    # 4. Largest HC prediction errors (for failure analysis).
-    _add(
         sorted(
             charts,
-            key=lambda c: -abs(c["pred"]["hc"] - (c["labels"]["hc"] or c["pred"]["hc"])),
+            key=lambda c: -sum(float(x) for x in (c.get("hcn_lane_s") or [])),
         ),
         max(1, max_charts // 5),
     )
-    # 5. Fill remaining evenly sorted by HC rating.
-    by_hc = sorted(charts, key=lambda c: c["labels"]["hc"] or 0.0)
-    step = max(1, len(by_hc) // max(1, max_charts - len(selected)))
-    _add(by_hc[::step], max_charts - len(selected))
-    _add(by_hc, max_charts - len(selected))
+    # 4. Largest HC prediction errors (only charts with both label and prediction).
+    error_charts = [
+        ch
+        for ch in charts
+        if isinstance(ch.get("labels"), dict)
+        and ch["labels"].get("hc") is not None
+        and isinstance(ch.get("pred"), dict)
+        and ch["pred"].get("hc") is not None
+    ]
+    _add(
+        sorted(
+            error_charts,
+            key=lambda c: -abs(
+                float(c["pred"]["hc"]) - float(c["labels"]["hc"])
+            ),
+        ),
+        max(1, max_charts // 5),
+    )
+    # 5. Fill remaining evenly sorted by HC rating (only charts that have an HC label).
+    by_hc = sorted(
+        [
+            ch
+            for ch in charts
+            if isinstance(ch.get("labels"), dict)
+            and ch["labels"].get("hc") is not None
+        ],
+        key=lambda c: float(c["labels"]["hc"]),
+    )
+    if by_hc:
+        step = max(1, len(by_hc) // max(1, max_charts - len(selected)))
+        _add(by_hc[::step], max_charts - len(selected))
+        _add(by_hc, max_charts - len(selected))
+    # 6. Deterministic fallback without using missing labels as ratings.
+    if len(selected) < max_charts:
+        _add(
+            sorted(charts, key=lambda c: str(c.get("chart_id", ""))),
+            max_charts - len(selected),
+        )
     return selected
+
+
+def _validate_report_provenance(payload: dict, corpus: Corpus) -> None:
+    """Validate v2 report provenance, chart identities, and timeline lengths before events()."""
+    if payload.get("details_schema_version") != 2:
+        raise ValueError("Unsupported difficulty details schema")
+    if payload.get("corpus_fingerprint") != corpus.fingerprint:
+        raise ValueError("Report corpus_fingerprint mismatch")
+    prediction_split = payload.get("prediction_split")
+    if prediction_split not in ("train-OOF", "val"):
+        raise ValueError("Report split mismatch")
+    expected_corpus_split = "train" if prediction_split == "train-OOF" else "val"
+    charts = payload.get("charts")
+    if not isinstance(charts, list):
+        raise ValueError("Report chart identity mismatch: charts must be a list")
+    if payload.get("n_charts") != len(charts):
+        raise ValueError("Report chart identity mismatch: n_charts mismatch")
+
+    seen_ids: set = set()
+    for ch in charts:
+        if not isinstance(ch, dict):
+            raise ValueError("Report chart identity mismatch")
+        chart_id = ch.get("chart_id")
+        if chart_id in seen_ids:
+            raise ValueError("Duplicate report chart_id")
+        seen_ids.add(chart_id)
+
+    split_indices = {
+        int(idx) for idx in corpus.chart_indices(expected_corpus_split)
+    }
+    table = corpus.table()
+    rows_by_idx: dict[int, object] = {}
+    for row_idx, row in table.iterrows():
+        try:
+            rows_by_idx[int(row_idx)] = row
+        except (TypeError, ValueError):
+            continue
+
+    required_timeline_fields = (
+        "d_t",
+        "d_eff",
+        "fatigue",
+        "subunit_start_ms",
+        "subunit_end_ms",
+        "n_judged",
+        "hcn_lane_s",
+        "cn_lane_s",
+        "is_rest",
+    )
+    for ch in charts:
+        if ch.get("split") != expected_corpus_split:
+            raise ValueError("Report split mismatch")
+        try:
+            chart_idx_raw = ch.get("chart_idx")
+            if isinstance(chart_idx_raw, bool):
+                raise ValueError
+            chart_idx = int(chart_idx_raw)
+        except (TypeError, ValueError):
+            raise ValueError("Report chart identity mismatch") from None
+        if chart_idx not in split_indices:
+            raise ValueError("Report chart identity mismatch")
+        row = rows_by_idx.get(chart_idx)
+        if row is None:
+            raise ValueError("Report chart identity mismatch")
+        try:
+            level_matches = int(row["level"]) == int(ch.get("level"))
+        except (TypeError, ValueError):
+            level_matches = False
+        if (
+            str(row["chart_id"]) != str(ch.get("chart_id"))
+            or str(row["song_group_id"]) != str(ch.get("song_group_id"))
+            or not level_matches
+            or str(row["split"]) != expected_corpus_split
+        ):
+            raise ValueError("Report chart identity mismatch")
+
+        d_t = ch.get("d_t")
+        if d_t is None:
+            raise ValueError("Report requires subunit difficulty curves")
+        if not isinstance(d_t, (list, tuple)):
+            raise ValueError("Report timeline length mismatch")
+        timeline_len = len(d_t)
+        for field in required_timeline_fields:
+            value = ch.get(field)
+            if not isinstance(value, (list, tuple)) or len(value) != timeline_len:
+                raise ValueError("Report timeline length mismatch")
+        trajectories = ch.get("trajectories")
+        if trajectories is not None:
+            if not isinstance(trajectories, dict):
+                raise ValueError("Report timeline length mismatch")
+            for values in trajectories.values():
+                if values is None:
+                    continue
+                if not isinstance(values, (list, tuple)) or len(values) != timeline_len:
+                    raise ValueError("Report timeline length mismatch")
 
 
 def build_difficulty_report_html(
@@ -85,12 +215,11 @@ def build_difficulty_report_html(
 ) -> Path:
     """Render an interactive self-contained HTML viewer (strictly non-test charts)."""
     payload = json.loads(Path(details_json_path).read_text(encoding="utf-8"))
+    corpus = Corpus.open(corpus_dir, allow_test=False)
+    _validate_report_provenance(payload, corpus)
     all_charts = payload["charts"]
-    if any(ch.get("split") == "test" for ch in all_charts):
-        raise ValueError("Refusing to render sealed test-split charts")
 
     selected = _select_representative_charts(all_charts, max_charts=max_charts)
-    corpus = Corpus.open(corpus_dir, allow_test=False)
 
     rendered_charts: list[dict] = []
     for ch in selected:
@@ -163,10 +292,12 @@ const CHARTS = {data_json};
 const sel = document.getElementById("chartSelect");
 CHARTS.forEach((c, idx) => {{
   const opt = document.createElement("option");
-  const hc = c.labels.hc != null ? c.labels.hc.toFixed(2) : "?";
-  const ec = c.labels.ec != null ? c.labels.ec.toFixed(2) : "?";
+  const labels = c.labels || {{}};
+  const hc = labels.hc != null ? labels.hc.toFixed(2) : "?";
+  const ec = labels.ec != null ? labels.ec.toFixed(2) : "?";
+  const predHc = (c.pred && c.pred.hc != null) ? c.pred.hc.toFixed(2) : "?";
   opt.value = idx;
-  opt.textContent = `${{c.title}} [${{c.diftype}}] (HC ${{hc}} vs ${{c.pred.hc.toFixed(2)}} | EC ${{ec}})`;
+  opt.textContent = `${{c.title}} [${{c.diftype}}] (HC ${{hc}} vs ${{predHc}} | EC ${{ec}})`;
   sel.appendChild(opt);
 }});
 
@@ -177,7 +308,7 @@ function linePath(xs, ys) {{
 
 function renderChart(idx) {{
   const c = CHARTS[idx];
-  const l = c.labels, p = c.pred;
+  const l = c.labels || {{}}, p = c.pred || {{}};
   const gapTrue = (l.hc != null && l.ec != null) ? (l.hc - l.ec) : null;
   const gapPred = p.hc - p.ec;
   const exhTrue = (l.exh != null && l.hc != null) ? (l.exh - l.hc) : null;
@@ -281,10 +412,16 @@ function renderChart(idx) {{
     btnBox.appendChild(btn);
     if (!s.is_rest && firstActive === 0 && k > 0 && c.segments[0].is_rest) firstActive = k;
   }});
+  if (!c.segments || c.segments.length === 0) {{
+    document.getElementById("segInfo").textContent = "No active segments";
+    document.getElementById("svgBox").innerHTML = "";
+    return;
+  }}
   selectSegment(c, firstActive);
 }}
 
 function selectSegment(c, k) {{
+  if (!c.segments || !c.segments[k]) return;
   document.querySelectorAll(".seg-btn").forEach((b, i) => b.classList.toggle("active", i === k));
   const s = c.segments[k];
   const r = (c.segment_rollup || [])[k];
