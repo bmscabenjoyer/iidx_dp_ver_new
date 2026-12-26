@@ -26,8 +26,8 @@ from iidx_dp.corpus import (
     RAW_DP_LANES,
     TAP,
     ChartEvents,
-    time_at_beat,
 )
+from iidx_dp.beat_time import resolve_beat_boundary
 
 # Lane colors in raw DP coordinates (0=1P S, 1..7=1P K1..7, 8..14=2P K1..7, 15=2P S).
 _NOTE_FILL = {
@@ -111,8 +111,10 @@ def render_passage_svg(
     if end_beat <= start_beat:
         raise ValueError("end_beat must be > start_beat")
 
-    start_ms = time_at_beat(ev, start_beat)
-    end_ms = time_at_beat(ev, end_beat)
+    b_start = resolve_beat_boundary(ev, start_beat)
+    b_end = resolve_beat_boundary(ev, end_beat)
+    start_ms = b_start.time_ms
+    end_ms = b_end.time_ms
     dur_sec = (end_ms - start_ms) / 1000.0
     n_beats = end_beat - start_beat
 
@@ -193,8 +195,8 @@ def render_passage_svg(
         )
 
     # Draw holds first (under taps), then tap/endpoint bars.
-    lo = int(np.searchsorted(ev.times_ms, start_ms, side="left")) if len(ev) > 0 else 0
-    hi = int(np.searchsorted(ev.times_ms, end_ms, side="left")) if len(ev) > 0 else 0
+    lo = b_start.event_idx
+    hi = b_end.event_idx
     init_holds = _active_holds_at_start(ev, start_ms)
     note_h = 4.2
 

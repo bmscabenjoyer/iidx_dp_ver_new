@@ -16,6 +16,7 @@ from iidx_dp.corpus import (
     TAP,
     ChartEvents,
 )
+from iidx_dp.beat_time import event_bounds_ms
 
 Task = Literal["placement", "timing"]
 # Per-lane compact hold channels: [in_std, in_alt, start_std, start_alt, end]
@@ -64,8 +65,7 @@ def extract_hand(ev: ChartEvents, side: int, start_ms: float, end_ms: float) -> 
             holding[col] = True
             open_kind[col] = (val & int(HOLD_KIND_MASK)) >> HOLD_KIND_SHIFT
 
-    lo = int(np.searchsorted(ev.times_ms, start_ms, side="left"))
-    hi = int(np.searchsorted(ev.times_ms, end_ms, side="left"))
+    lo, hi = event_bounds_ms(ev, start_ms, end_ms)
 
     if lo > 0:
         prefix = ev.lanes[:lo, cols]

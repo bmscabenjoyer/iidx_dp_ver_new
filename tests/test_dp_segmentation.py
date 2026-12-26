@@ -146,9 +146,28 @@ class TestDPSegmentation(unittest.TestCase):
         rows = [(b, {1: int(TAP), 14: int(TAP)}) for b in np.linspace(4.0, 16.0, 13)]
         ev = _chart_from_events(rows, bpm_values=(150.0,), time_jitter_ms=-1e-7)
         units = build_atomic_units(ev)
-        self.assertEqual([(u.start_beat, u.end_beat) for u in units], [(4, 8), (8, 12), (12, 16)])
-        self.assertEqual(sum(u.n_events for u in units), 26)
+        self.assertEqual(
+            [(u.start_beat, u.end_beat) for u in units],
+            [(4, 8), (8, 12), (12, 16), (16, 20)],
+        )
+        self.assertEqual(sum(u.n_events for u in units), 13)
         self.assertTrue(all(not u.is_rest for u in units))
+
+    def test_build_atomic_units_exact_barline_boundaries(self) -> None:
+        # 150 BPM => 4 beats = 1600 ms. Events on every bar line must start the next bar,
+        # including an exact terminal bar-line event which receives its own trailing bar.
+        rows = [(float(b), {1: int(TAP), 14: int(TAP)}) for b in (0.0, 4.0, 8.0, 12.0, 16.0)]
+        ev = _chart_from_events(rows, bpm_values=(150.0,))
+        units = build_atomic_units(ev)
+        self.assertEqual(
+            [(u.start_beat, u.end_beat) for u in units],
+            [(0.0, 4.0), (4.0, 8.0), (8.0, 12.0), (12.0, 16.0), (16.0, 20.0)],
+        )
+        self.assertEqual([(u.start_event_idx, u.end_event_idx) for u in units], [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)])
+        self.assertEqual([u.n_events for u in units], [1, 1, 1, 1, 1])
+        for k, unit in enumerate(units):
+            self.assertAlmostEqual(unit.start_ms, k * 1600.0, places=9)
+            self.assertAlmostEqual(unit.end_ms, (k + 1) * 1600.0, places=9)
 
     def test_build_atomic_units_soflan_rest_and_bridged_hold(self) -> None:
         # Mid-bar BPM jump at beat 6.0 (120 -> 180) plus a hold-free long rest from beat 10 to 16.

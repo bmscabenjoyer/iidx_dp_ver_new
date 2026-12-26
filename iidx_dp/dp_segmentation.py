@@ -36,6 +36,7 @@ from iidx_dp.corpus import (
     ChartEvents,
     time_at_beat,
 )
+from iidx_dp.beat_time import event_bounds_ms, resolve_beat_boundary
 from iidx_dp.dp_masking import DPInputs, extract_dp_window, mask_dp
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import (
@@ -115,6 +116,8 @@ class AtomicUnit:
     eff_bpm: float
     start_is_bar: bool
     start_bpm_log_jump: float
+    start_event_idx: int = 0
+    end_event_idx: int = 0
 
 
 @dataclass(frozen=True)
@@ -160,6 +163,8 @@ class ChartSegment:
     split_reason: SegmentationReason
     boundary_score: float
     axis_deltas: dict[str, float]
+    start_event_idx: int = 0
+    end_event_idx: int = 0
 
     @property
     def n_bars(self) -> float:
@@ -247,7 +252,10 @@ def build_atomic_units(
         first_beat = float(ev.beats[0])
         last_beat = float(ev.beats[-1])
         start_beat = max(0.0, math.floor(first_beat / bpb) * bpb)
-        end_beat = max(start_beat + bpb, math.ceil((last_beat + 1e-6) / bpb) * bpb)
+        if last_beat >= 0.0:
+            end_beat = max(start_beat + bpb, (math.floor(last_beat / bpb) + 1.0) * bpb)
+        else:
+            end_beat = start_beat + bpb
 
     n_bars = int(round((end_beat - start_beat) / bpb))
     boundaries: list[float] = [start_beat + k * bpb for k in range(n_bars + 1)]
@@ -285,19 +293,15 @@ def build_atomic_units(
         _insert_or_tag(b_exit)
 
     units: list[AtomicUnit] = []
-    n_pairs = len(boundaries) - 1
-    for pair_idx, (b0, b1) in enumerate(zip(boundaries[:-1], boundaries[1:])):
-        t0 = time_at_beat(ev, b0)
-        t1 = time_at_beat(ev, b1)
-        if len(ev) > 0:
-            if pair_idx == 0 and ev.times_ms[0] >= 0.0:
-                t0 = min(t0, float(ev.times_ms[0]))
-            if pair_idx == n_pairs - 1 and t1 <= float(ev.times_ms[-1]):
-                t1 = float(np.nextafter(float(ev.times_ms[-1]), np.inf))
+    for b0, b1 in zip(boundaries[:-1], boundaries[1:]):
+        bound0 = resolve_beat_boundary(ev, float(b0))
+        bound1 = resolve_beat_boundary(ev, float(b1))
+        t0 = bound0.time_ms
+        t1 = bound1.time_ms
         if t1 <= t0:
             continue
         c1, c2 = extract_dp_window(ev, t0, t1)
-        n_events = len(c1.taps) + len(c2.taps)
+        n_events = int(bound1.event_idx - bound0.event_idx)
         has_hold = bool(
             c1.holds.any()
             or c2.holds.any()
@@ -319,6 +323,8 @@ def build_atomic_units(
                 eff_bpm=float(eff_bpm),
                 start_is_bar=(b0_key in bar_set),
                 start_bpm_log_jump=float(bpm_jumps.get(b0_key, 0.0)),
+                start_event_idx=int(bound0.event_idx),
+                end_event_idx=int(bound1.event_idx),
             )
         )
     # Drop trailing empty bars created solely by float rounding of a final on-bar note.
@@ -377,10 +383,9 @@ def extract_full_chart_sequences(
     if coord_layer not in DP_COORD_LAYERS:
         raise ValueError(f"unknown coord_layer {coord_layer!r}")
 
-    full_lo = int(np.searchsorted(ev.times_ms, start_ms, side="left"))
-    full_hi = int(np.searchsorted(ev.times_ms, end_ms, side="left"))
-    raw_1p = _active_side_indices(ev, 0, full_lo, full_hi)
-    raw_2p = _active_side_indices(ev, 1, full_lo, full_hi)
+    full_lo, full_hi = event_bounds_ms(ev, start_ms, end_ms)
+    raw_1p = _active_side_indices(ev, 0, full_lo, full_hi).astype(np.int64, copy=False)
+    raw_2p = _active_side_indices(ev, 1, full_lo, full_hi).astype(np.int64, copy=False)
     times_1p = ev.times_ms[raw_1p].astype(np.float64, copy=True)
     times_2p = ev.times_ms[raw_2p].astype(np.float64, copy=True)
 
@@ -401,8 +406,7 @@ def extract_full_chart_sequences(
     for w_start, w_end, k_start, k_end in windows:
         c1, c2 = extract_dp_window(ev, w_start, w_end)
         dp_rows.append(_safe_unmasked_dp(c1, c2))
-        w_lo = int(np.searchsorted(ev.times_ms, w_start, side="left"))
-        w_hi = int(np.searchsorted(ev.times_ms, w_end, side="left"))
+        w_lo, w_hi = event_bounds_ms(ev, w_start, w_end)
         p1_lo = int(np.searchsorted(raw_1p, w_lo, side="left"))
         p1_hi = int(np.searchsorted(raw_1p, w_hi, side="left"))
         p2_lo = int(np.searchsorted(raw_2p, w_lo, side="left"))
@@ -509,10 +513,10 @@ def compute_unit_features(
         raw_e = _unit_explicit_vector(dp_u, u.end_ms - u.start_ms)
         exp_raw[i] = raw_e
 
-        a1 = int(np.searchsorted(seqs.times_1p, u.start_ms, side="left"))
-        b1 = int(np.searchsorted(seqs.times_1p, u.end_ms, side="left"))
-        a2 = int(np.searchsorted(seqs.times_2p, u.start_ms, side="left"))
-        b2 = int(np.searchsorted(seqs.times_2p, u.end_ms, side="left"))
+        a1 = int(np.searchsorted(seqs.raw_idx_1p, u.start_event_idx, side="left"))
+        b1 = int(np.searchsorted(seqs.raw_idx_1p, u.end_event_idx, side="left"))
+        a2 = int(np.searchsorted(seqs.raw_idx_2p, u.start_event_idx, side="left"))
+        b2 = int(np.searchsorted(seqs.raw_idx_2p, u.end_event_idx, side="left"))
 
         h1 = seqs.hand_1p[a1:b1].astype(np.float64)
         h2 = seqs.hand_2p[a2:b2].astype(np.float64)
@@ -743,6 +747,8 @@ def segment_units_dp(
                 split_reason=reason,
                 boundary_score=score,
                 axis_deltas=deltas,
+                start_event_idx=u0.start_event_idx,
+                end_event_idx=u1.end_event_idx,
             )
         )
     return segments
