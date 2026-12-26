@@ -58,7 +58,7 @@ def dp_loss(
             torch.as_tensor(np.concatenate(eligible), device=device),
         )
     else:
-        placement = taps[0][:0].sum()
+        placement = taps[0][:0].float().sum()
     # Stream lengths differ. Only the bounded slices inside timing_loss are scored.
     if not n_time:
         return placement

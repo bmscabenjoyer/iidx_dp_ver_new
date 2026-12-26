@@ -2,8 +2,10 @@
 
 import io
 import json
+import math
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +25,22 @@ from iidx_dp.pretrain_dp import main
 from tests.test_corpus import _write_synthetic_corpus
 from tests.test_dp_model import crop
 from tests.test_dp_sampling import _async_chart, _sync_chart
+
+
+def _assert_finite_metrics(test: unittest.TestCase, records: list[dict]) -> None:
+    def check(value: object) -> None:
+        if isinstance(value, float):
+            test.assertTrue(math.isfinite(value), value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                check(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                check(item)
+
+    test.assertTrue(records)
+    for record in records:
+        check(record)
 
 
 class TestDPTraining(unittest.TestCase):
@@ -144,6 +162,19 @@ class TestDPTraining(unittest.TestCase):
             ])
         return [json.loads(line) for line in (path / "metrics.jsonl").read_text().splitlines()]
 
+    def train_bf16(self, name: str, steps: int, *extra: str) -> list[dict]:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            records = self.train(name, steps, "--amp", "bf16", *extra)
+        self.assertTrue(
+            any(
+                issubclass(w.category, RuntimeWarning) and "bf16" in str(w.message)
+                for w in caught
+            ),
+            [str(w.message) for w in caught],
+        )
+        return records
+
     def test_resume_matches_continuous_training(self) -> None:
         full = self.train("full", 4)
         self.train("paused", 2)
@@ -204,3 +235,61 @@ class TestDPTraining(unittest.TestCase):
                 "--h3-checkpoint", str(self.h3), "--out-dir", str(stale_dir),
                 "--steps", "1", "--batch-size", "2", "--val-crops", "1",
             ])
+
+    def test_amp_bf16_cpu_finite_and_resume_bit_identical(self) -> None:
+        full = self.train_bf16("bf16-full", 4)
+        self.train_bf16("bf16-paused", 2)
+        checkpoint = self.root / "bf16-paused" / "latest.pt"
+        resumed = self.train_bf16("bf16-paused", 4, "--resume", str(checkpoint))
+        _assert_finite_metrics(self, full)
+        _assert_finite_metrics(self, resumed)
+        self.assertEqual(full[-1], resumed[-1])
+        expected = torch.load(
+            self.root / "bf16-full" / "latest.pt", weights_only=True
+        )
+        actual = torch.load(checkpoint, weights_only=True)
+        self.assertEqual(expected["config"]["amp"], "bf16")
+        self.assertEqual(expected["rng"], actual["rng"])
+        for key in ("model", "optimizer", "torch_rng"):
+            torch.testing.assert_close(expected[key], actual[key], atol=0, rtol=0)
+
+    def test_amp_fp16_cpu_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "fp16"):
+            self.train("fp16", 1, "--amp", "fp16")
+
+    def test_resume_rejects_amp_mismatch_and_eval_only_accepts_legacy_checkpoint(
+        self,
+    ) -> None:
+        self.train("legacy-source", 1)
+        state = torch.load(
+            self.root / "legacy-source" / "latest.pt", weights_only=True
+        )
+        state["config"].pop("amp")
+        state["config"].pop("amp_precision")
+        legacy_dir = self.root / "legacy"
+        legacy_dir.mkdir()
+        legacy = legacy_dir / "latest.pt"
+        torch.save(state, legacy)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                self.train(
+                    "legacy", 2, "--resume", str(legacy), "--amp", "bf16"
+                )
+        # Simulated CUDA FP16 --amp auto checkpoint must not silently resume as CPU fp32.
+        state_auto = torch.load(
+            self.root / "legacy-source" / "latest.pt", weights_only=True
+        )
+        state_auto["config"]["amp"] = "auto"
+        state_auto["config"]["amp_precision"] = "fp16"
+        auto_dir = self.root / "auto-fp16"
+        auto_dir.mkdir()
+        auto_ckpt = auto_dir / "latest.pt"
+        torch.save(state_auto, auto_ckpt)
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            self.train("auto-fp16", 2, "--resume", str(auto_ckpt), "--amp", "auto")
+        evaluated = self.train_bf16(
+            "legacy", 1, "--resume", str(legacy), "--eval-only"
+        )
+        _assert_finite_metrics(self, evaluated)
+        self.assertIn("val", evaluated[-1])

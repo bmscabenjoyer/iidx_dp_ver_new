@@ -17,6 +17,7 @@ DEFAULT_TIMING_WEIGHT = 10.0
 
 def placement_loss(logits: Tensor, labels: Tensor, eligible: Tensor) -> Tensor:
     """BCE per eligible lane plus half the mean CE over nonempty chords."""
+    logits = logits.float()
     bce = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
     binary = (bce * eligible).sum() / eligible.sum().clamp_min(1)
     positives = labels * eligible
@@ -29,6 +30,7 @@ def placement_loss(logits: Tensor, labels: Tensor, eligible: Tensor) -> Tensor:
 
 def timing_loss(logits: Tensor, examples: list[HandExample]) -> Tensor:
     """Mean KL over bounded spans, including both anchor gaps."""
+    logits = logits.float()
     scores = []
     targets = []
     for row, example in enumerate(examples):

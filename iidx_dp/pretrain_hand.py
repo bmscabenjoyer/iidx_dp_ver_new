@@ -12,7 +12,7 @@ from iidx_dp.eval_hand import VAL_SEED, evaluate, hold_validation_set, validatio
 from iidx_dp.hand_model import HandModel, collate_inputs
 from iidx_dp.hand_objectives import DEFAULT_TIMING_WEIGHT, hand_loss
 from iidx_dp.hand_sampling import CROP_MS, HandSampler
-from iidx_dp.pretrain import _cosine_lr, atomic_torch_save
+from iidx_dp.pretrain import _cosine_lr, _resolve_amp_config, atomic_torch_save
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -38,6 +38,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Additional hold-bearing validation placement crops")
     parser.add_argument("--device", choices=("cpu", "cuda"),
                         default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--amp", choices=("none", "auto", "bf16", "fp16"), default="none")
     parser.add_argument("--resume", type=Path, help="Continue to --steps total steps")
     parser.add_argument("--eval-only", action="store_true", help="Evaluate --resume")
     args = parser.parse_args(argv)
@@ -69,6 +70,8 @@ def _val_objective(val_report: dict, timing_weight: float) -> float:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    use_amp, amp_dtype = _resolve_amp_config(args.amp, args.device)
+    amp_precision = ("bf16" if amp_dtype == torch.bfloat16 else "fp16") if use_amp else "fp32"
     latest = args.out_dir / "latest.pt"
     best = args.out_dir / "best.pt"
     if latest.exists() and not args.eval_only:
@@ -86,6 +89,10 @@ def main(argv: list[str] | None = None) -> None:
         timing=timing, transformer_layers=transformer_layers, dropout=dropout
     ).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    scaler = torch.amp.GradScaler(
+        "cuda",
+        enabled=use_amp and amp_dtype == torch.float16 and args.device == "cuda",
+    )
     sampler = HandSampler(corpus, "train", args.seed)
     config = {
         "variant": args.variant, "seed": args.seed, "fingerprint": corpus.fingerprint,
@@ -93,7 +100,7 @@ def main(argv: list[str] | None = None) -> None:
         "min_lr_ratio": args.min_lr_ratio, "schedule_steps": schedule_steps,
         "timing_weight": args.timing_weight,
         "transformer_layers": transformer_layers, "dropout": dropout,
-        "crop_ms": CROP_MS, "val_seed": VAL_SEED,
+        "amp": args.amp, "amp_precision": amp_precision, "crop_ms": CROP_MS, "val_seed": VAL_SEED,
         "val_crops": args.val_crops, "hold_val_crops": args.hold_val_crops,
     }
     step = 0
@@ -102,13 +109,21 @@ def main(argv: list[str] | None = None) -> None:
         state = torch.load(args.resume, map_location="cpu", weights_only=True)
         expected = dict(config)
         saved = dict(state["config"])
+        saved.setdefault("amp", "none")
+        saved.setdefault("amp_precision", "fp32")
         if args.eval_only:
             expected.pop("schedule_steps", None)
             saved.pop("schedule_steps", None)
+            expected.pop("amp", None)
+            saved.pop("amp", None)
+            expected.pop("amp_precision", None)
+            saved.pop("amp_precision", None)
         if saved != expected:
             raise ValueError("checkpoint configuration or corpus mismatch")
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
+        if scaler.is_enabled() and "scaler" in state:
+            scaler.load_state_dict(state["scaler"])
         sampler.rng.bit_generator.state = state["rng"]
         sampler.counts.update(state["counts"])
         if "torch_rng" in state:
@@ -143,6 +158,8 @@ def main(argv: list[str] | None = None) -> None:
         }
         if args.device == "cuda" and torch.cuda.is_available():
             payload["cuda_rng"] = torch.cuda.get_rng_state()
+        if scaler.is_enabled():
+            payload["scaler"] = scaler.state_dict()
         return payload
 
     if args.eval_only:
@@ -150,6 +167,7 @@ def main(argv: list[str] | None = None) -> None:
         report(val=val_rep, val_objective=_val_objective(val_rep, args.timing_weight))
         return
 
+    consecutive_skips = 0
     while step < args.steps:
         lr = _cosine_lr(step, schedule_steps, args.warmup_steps, args.lr, args.min_lr_ratio)
         for group in optimizer.param_groups:
@@ -160,10 +178,28 @@ def main(argv: list[str] | None = None) -> None:
             examples.append(sampler.draw(task))
         batch = collate_inputs([ex.inputs for ex in examples], args.device)
         optimizer.zero_grad(set_to_none=True)
-        loss = hand_loss(model(batch), examples, timing_weight=args.timing_weight)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-        optimizer.step()
+        with torch.amp.autocast(device_type=args.device, dtype=amp_dtype, enabled=use_amp):
+            loss = hand_loss(model(batch), examples, timing_weight=args.timing_weight)
+        if scaler.is_enabled():
+            scale_before = scaler.get_scale()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 1.0, error_if_nonfinite=False
+            )
+            scaler.step(optimizer)
+            scaler.update()
+            if (not bool(torch.isfinite(grad_norm))) or (scaler.get_scale() < scale_before):
+                sampler.counts["amp_skipped"] += 1
+                consecutive_skips += 1
+                if consecutive_skips >= 100:
+                    raise FloatingPointError("AMP GradScaler skipped 100 consecutive steps")
+                continue
+            consecutive_skips = 0
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            optimizer.step()
         step += 1
         if step == 1 or step % args.log_every == 0 or step == args.steps:
             report(train_loss=loss.item(), lr=lr)
