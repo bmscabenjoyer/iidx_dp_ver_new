@@ -934,7 +934,9 @@ def build_dp12_feature_cache(
 
     corpus = Corpus.open(corpus_dir, allow_test=False)
     ckpt = Path(checkpoint_path)
-    model, _ = load_dp_model(ckpt, device=device)
+    model, ckpt_cfg = load_dp_model(ckpt, None, seed=42, device=device)
+    if ckpt_cfg.get("fingerprint") and ckpt_cfg["fingerprint"] != corpus.fingerprint:
+        raise ValueError("checkpoint corpus fingerprint does not match corpus_dir")
     model.eval()
 
     if calibrator_path is not None and Path(calibrator_path).exists():
