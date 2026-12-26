@@ -55,7 +55,6 @@ from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import (
     DPReadoutCalibrator,
     extract_dp_sequences,
-    fit_dp_readout_from_corpus,
 )
 from iidx_dp.dp_segmentation import (
     AtomicUnit,
@@ -67,6 +66,12 @@ from iidx_dp.dp_segmentation import (
 )
 from iidx_dp.eval_dp_retrieval import load_dp_model
 from iidx_dp.hand_masking import TiedTimestampError
+from iidx_dp.readout_cache import (
+    default_calibrator_path,
+    dp_calibrator_key,
+    load_or_fit_dp_calibrator,
+    sha256_file,
+)
 
 DEFAULT_MAX_SUBUNIT_MS: float = 2500.0
 
@@ -1970,15 +1975,30 @@ def build_dp12_feature_cache(
         raise ValueError("checkpoint corpus fingerprint does not match corpus_dir")
     model.eval()
 
-    if calibrator_path is not None and Path(calibrator_path).exists():
+    if calibrator_path is not None:
         cal_path = Path(calibrator_path)
-        calibrator = DPReadoutCalibrator.load(cal_path)
-        cal_sha = _sha256_file(cal_path)
     else:
-        calibrator = fit_dp_readout_from_corpus(model, corpus, coord_layer=coord_layer)
-        cal_path = Path(output_dir) / f"calibrator_{coord_layer}.npz"
-        calibrator.save(cal_path)
-        cal_sha = _sha256_file(cal_path)
+        key = dp_calibrator_key(
+            checkpoint_sha256=sha256_file(ckpt),
+            corpus_fingerprint=corpus.fingerprint,
+            coord_layer=coord_layer,
+            center_crops=512,
+            seed=20261226,
+        )
+        cal_path = default_calibrator_path(
+            Path(output_dir), coord_layer=coord_layer, calibrator_key=key
+        )
+    calibrator = load_or_fit_dp_calibrator(
+        model,
+        corpus,
+        checkpoint_path=ckpt,
+        cache_path=cal_path,
+        coord_layer=coord_layer,
+        center_crops=512,
+        seed=20261226,
+        device=device,
+    )
+    cal_sha = _sha256_file(cal_path)
 
     seg_cfg = SegmentationConfig(coord_layer=coord_layer)
     charts: list[ChartDifficultyCache] = []

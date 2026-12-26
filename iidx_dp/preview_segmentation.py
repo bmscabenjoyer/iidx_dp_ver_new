@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import html
 import json
 from pathlib import Path
@@ -12,7 +11,7 @@ import numpy as np
 import torch
 
 from iidx_dp.corpus import ChartEvents, Corpus
-from iidx_dp.dp_readout import DP_COORD_LAYERS, DPReadoutCalibrator, fit_dp_readout_from_corpus
+from iidx_dp.dp_readout import DP_COORD_LAYERS
 from iidx_dp.dp_segmentation import (
     AtomicUnit,
     ChartSegment,
@@ -21,6 +20,12 @@ from iidx_dp.dp_segmentation import (
     segment_chart,
 )
 from iidx_dp.eval_dp_retrieval import load_dp_model
+from iidx_dp.readout_cache import (
+    default_calibrator_path,
+    dp_calibrator_key,
+    load_or_fit_dp_calibrator,
+    sha256_file,
+)
 from iidx_dp.render_chart import render_passage_svg
 
 _REASON_COLORS: dict[str, str] = {
@@ -255,6 +260,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--dp-checkpoint", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--calibrator", type=Path, default=None)
     parser.add_argument("--coord-layer", choices=DP_COORD_LAYERS, default="final")
     parser.add_argument("--split-penalty", type=float, default=0.70)
     parser.add_argument("--short-penalty", type=float, default=0.35)
@@ -269,17 +275,29 @@ def main(argv: list[str] | None = None) -> None:
     if config.get("fingerprint") != corpus.fingerprint:
         raise ValueError("checkpoint corpus fingerprint does not match --corpus")
 
-    prov = hashlib.sha256(
-        f"{args.dp_checkpoint.resolve()}:{corpus.fingerprint}:{args.coord_layer}:{args.center_crops}".encode("utf-8")
-    ).hexdigest()[:12]
-    cal_path = args.out_dir / f"calibrator_{args.coord_layer}_{prov}.npz"
-    if cal_path.is_file():
-        calibrator = DPReadoutCalibrator.load(cal_path)
+    if args.calibrator is not None:
+        cal_path = args.calibrator
     else:
-        calibrator = fit_dp_readout_from_corpus(
-            model, corpus, coord_layer=args.coord_layer, n_crops=args.center_crops
+        key = dp_calibrator_key(
+            checkpoint_sha256=sha256_file(args.dp_checkpoint),
+            corpus_fingerprint=corpus.fingerprint,
+            coord_layer=args.coord_layer,
+            center_crops=args.center_crops,
+            seed=20261226,
         )
-        calibrator.save(cal_path)
+        cal_path = default_calibrator_path(
+            args.out_dir, coord_layer=args.coord_layer, calibrator_key=key
+        )
+    calibrator = load_or_fit_dp_calibrator(
+        model,
+        corpus,
+        checkpoint_path=args.dp_checkpoint,
+        cache_path=cal_path,
+        coord_layer=args.coord_layer,
+        center_crops=args.center_crops,
+        seed=20261226,
+        device=device,
+    )
 
     cfg = SegmentationConfig(
         coord_layer=args.coord_layer,

@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import math
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -23,7 +24,12 @@ from iidx_dp.corpus import (
 )
 from iidx_dp.dp_masking import extract_dp_window, mask_dp, unmasked_dp_inputs
 from iidx_dp.dp_model import DPFusionModel
-from iidx_dp.dp_readout import DPReadoutCalibrator, extract_dp_sequences
+from iidx_dp.dp_readout import (
+    DPReadoutCalibrator,
+    dp_explicit_features,
+    extract_dp_sequences,
+    grouped_event_log_rate,
+)
 from iidx_dp.dp_segmentation import (
     AtomicUnit,
     SegmentationConfig,
@@ -37,6 +43,11 @@ from iidx_dp.dp_segmentation import (
 )
 from iidx_dp.hand_model import HandModel
 from iidx_dp.hand_readout import HandReadoutCalibrator
+from iidx_dp.readout_cache import (
+    dp_calibrator_key,
+    load_or_fit_dp_calibrator,
+    sha256_file,
+)
 from iidx_dp.build_seg_index import INDEX_AXES, index_chart_segments
 from iidx_dp.dp_search_server import SearchIndex, render_passage_ms_svg
 from iidx_dp.preview_segmentation import summarize_segmentation_stats
@@ -334,6 +345,161 @@ class TestDPSegmentation(unittest.TestCase):
         emb_b = encode_segments(ev_mir, segs_b, self.model, self.calibrator)
         for key in ("hand_pattern", "dp_coord", "dp_explicit"):
             np.testing.assert_allclose(emb_a[key], emb_b[key], atol=1e-5, rtol=0)
+
+    def test_unit_intensity_uses_calibrator_rate_definition(self) -> None:
+        # Synchronous two-hand taps where two rows fall inside one 0.5 ms group:
+        # n_events = 4 rows but only G = 3 event groups.
+        rows = [
+            (float(beat), {1: int(TAP), 9: int(TAP)})
+            for beat in (0.0, 0.001, 1.0, 3.0)
+        ]
+        ev = _chart_from_events(rows, bpm_values=(150.0,))
+        units = build_atomic_units(ev, SegmentationConfig(coord_layer="final"))
+        self.assertEqual(len(units), 1)
+        unit = units[0]
+        self.assertEqual(unit.n_events, 4)
+
+        seqs = extract_full_chart_sequences(
+            self.model,
+            ev,
+            start_ms=unit.start_ms,
+            end_ms=unit.end_ms,
+            coord_layer="final",
+        )
+        feats = compute_unit_features(
+            ev,
+            units,
+            seqs,
+            self.calibrator,
+            SegmentationConfig(coord_layer="final"),
+        )
+        c1, c2 = extract_dp_window(ev, unit.start_ms, unit.end_ms)
+        dp_in = unmasked_dp_inputs(c1, c2)
+        raw_e = dp_explicit_features(dp_in)
+        all_times = np.concatenate(
+            (
+                dp_in.hand_1p.visible_times_ms,
+                dp_in.hand_2p.visible_times_ms,
+            )
+        ).astype(np.float64)
+        self.assertEqual(len(all_times), 8)
+        self.assertEqual(len(np.unique(all_times)), 4)
+        self.assertAlmostEqual(
+            float(raw_e[22]), grouped_event_log_rate(all_times), places=6
+        )
+        self.assertNotAlmostEqual(
+            float(raw_e[22]),
+            math.log1p(
+                unit.n_events / ((unit.end_ms - unit.start_ms) / 1000.0)
+            ),
+            places=6,
+        )
+        np.testing.assert_array_equal(feats.explicit_raw[0], raw_e)
+
+        cal = self.calibrator
+        expected_rate_z = float(
+            np.clip(
+                (float(raw_e[22]) - cal.rate_mean) / cal.rate_std, -3.0, 3.0
+            )
+        )
+        cfg = SegmentationConfig(coord_layer="final")
+        w_total = (
+            cfg.weight_hand_pattern
+            + cfg.weight_dp_coord
+            + cfg.weight_dp_explicit
+            + cfg.weight_intensity
+        )
+        s_int = math.sqrt(cfg.weight_intensity / w_total)
+        actual_rate_component = float(
+            feats.combined[0, feats.slices["intensity"]][0]
+        )
+        self.assertAlmostEqual(actual_rate_component, s_int * 0.5 * expected_rate_z)
+        # Descriptive metadata remains n_events / duration_s.
+        self.assertAlmostEqual(
+            float(feats.events_per_sec[0]),
+            4.0 / ((unit.end_ms - unit.start_ms) / 1000.0),
+        )
+
+    def test_calibrator_key_and_provenance_sidecar(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt_a = root / "a.pt"
+            ckpt_a.write_bytes(b"checkpoint-bytes")
+            ckpt_copy = root / "copy.pt"
+            ckpt_copy.write_bytes(b"checkpoint-bytes")
+            ckpt_b = root / "b.pt"
+            ckpt_b.write_bytes(b"different-bytes")
+            corpus_fp = "f" * 64
+            common = dict(
+                corpus_fingerprint=corpus_fp,
+                coord_layer="final",
+                center_crops=512,
+                seed=20261226,
+            )
+            key_a = dp_calibrator_key(
+                checkpoint_sha256=sha256_file(ckpt_a), **common
+            )
+            key_copy = dp_calibrator_key(
+                checkpoint_sha256=sha256_file(ckpt_copy), **common
+            )
+            key_b = dp_calibrator_key(
+                checkpoint_sha256=sha256_file(ckpt_b), **common
+            )
+            self.assertEqual(len(key_a), 64)
+            self.assertEqual(key_a, key_copy)
+            self.assertNotEqual(key_a, key_b)
+
+            cache_path = root / "calibrator_final.npz"
+            self.calibrator.save(cache_path)
+            payload = {
+                "calibrator_key": key_a,
+                "calibrator_sha256": sha256_file(cache_path),
+                "schema_version": 2,
+                "checkpoint_sha256": sha256_file(ckpt_a),
+                "corpus_fingerprint": corpus_fp,
+                "coord_layer": "final",
+                "center_crops": 512,
+                "seed": 20261226,
+                "rate_policy": "group_span_250ms_v1",
+                "boundary_policy_version": 2,
+                "transition_policy_version": 2,
+            }
+            sidecar = cache_path.with_suffix(".json")
+            sidecar.write_text(json.dumps(payload), encoding="utf-8")
+            corpus = SimpleNamespace(fingerprint=corpus_fp)
+            loaded = load_or_fit_dp_calibrator(
+                self.model,
+                corpus,
+                checkpoint_path=ckpt_a,
+                cache_path=cache_path,
+                coord_layer="final",
+            )
+            self.assertEqual(loaded.coord_layer, self.calibrator.coord_layer)
+
+            bad = dict(payload, calibrator_sha256="0" * 64)
+            sidecar.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, "Calibrator provenance mismatch"
+            ):
+                load_or_fit_dp_calibrator(
+                    self.model,
+                    corpus,
+                    checkpoint_path=ckpt_a,
+                    cache_path=cache_path,
+                    coord_layer="final",
+                )
+
+            sidecar.unlink()
+            with self.assertRaisesRegex(
+                ValueError, "Calibrator provenance mismatch"
+            ):
+                load_or_fit_dp_calibrator(
+                    self.model,
+                    corpus,
+                    checkpoint_path=ckpt_a,
+                    cache_path=cache_path,
+                    coord_layer="final",
+                )
 
     def test_segment_units_dp_planted_transitions_caps_and_slow_bar(self) -> None:
         # Build 18 synthetic 1-bar units: [0..4) A, [4..8) B, [8..10) rest, [10..14) C, [14..18) D (BPM jump).
