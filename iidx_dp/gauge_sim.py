@@ -1,0 +1,385 @@
+"""Differentiable critical-skill IIDX DP gauge simulator and scale calibration.
+
+Aggregates an ordered sub-unit common difficulty sequence `d_t` alongside
+unstandardized physical metadata (`n_judged`, `duration_s`, `hcn_lane_s`,
+`is_rest`, `chart_total_judged`) into per-gauge critical skill thresholds `s*_g`
+and calibrated ratings (`ec`, `hc`, `exh`, `zasa`).
+
+Key mathematical invariants:
+- Stamina/fatigue state `F_t >= 0` is independent of candidate player skill `s`,
+  preserving strict monotonicity of every gauge margin `m_g(s)` in `s`.
+- HARD 30% low-life relief uses a smooth piecewise-exact integral whose
+  derivatives w.r.t. both gauge state `G` and raw step delta lie in `[rho_low, 1]`.
+- Critical skills `s*_g` are solved by vectorized bisection under `no_grad` and
+  differentiated in O(1) memory via a 1-step Implicit Function Theorem update.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Callable
+
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+GAUGE_NAMES: tuple[str, ...] = ("ec", "hc", "exh", "zasa")
+SIM_GAUGE_NAMES: tuple[str, ...] = ("ec", "nc", "hc", "exh")
+
+
+@dataclass(frozen=True)
+class GaugeMetaBatch:
+    """Padded batch of unstandardized physical metadata per sub-unit `(B, T)`."""
+
+    n_judged: Tensor  # (B, T) float32/64 >= 0
+    duration_s: Tensor  # (B, T) float32/64 > 0 on valid steps
+    hcn_lane_s: Tensor  # (B, T) float32/64 >= 0
+    is_rest: Tensor  # (B, T) bool
+    valid: Tensor  # (B, T) bool
+    chart_total_judged: Tensor  # (B,) float32/64 > 0
+
+
+@dataclass(frozen=True)
+class GaugeSimOutput:
+    """Outputs of `DifferentiableGaugeSimulator`."""
+
+    d_eff: Tensor  # (B, T)
+    fatigue: Tensor  # (B, T)
+    s_star: dict[str, Tensor]  # keys: ec, nc, hc, exh -> (B,)
+    pred: dict[str, Tensor]  # keys: ec, hc, exh, zasa -> (B,)
+    trajectories: dict[str, Tensor] | None = None  # optional (B, T) at s*_g
+
+
+def _inv_softplus(y: float) -> float:
+    if y <= 0.0:
+        raise ValueError(f"inv_softplus requires y > 0, got {y}")
+    if y > 20.0:
+        return y
+    return math.log(math.expm1(y))
+
+
+def _soft_min(x: Tensor, c: float, beta: float) -> Tensor:
+    return c - F.softplus(c - x, beta=beta)
+
+
+def _soft_max(x: Tensor, c: float, beta: float) -> Tensor:
+    return c + F.softplus(x - c, beta=beta)
+
+
+def _soft_clamp(x: Tensor, lo: float, hi: float, beta: float) -> Tensor:
+    return _soft_min(_soft_max(x, lo, beta), hi, beta)
+
+
+def hc_low_life_step(
+    gauge: Tensor, delta: Tensor, rho_low: Tensor
+) -> Tensor:
+    """Apply smooth, strictly monotone HARD 30% low-life damage relief.
+
+    For `delta >= 0`, `below30_drain == 0` identically (no spurious recovery boost).
+    For `delta < 0`, damage spent below 30% is scaled by `rho_low` while keeping
+    both `d(next_g)/d(gauge)` and `d(next_g)/d(delta)` strictly in `[rho_low, 1]`.
+    """
+    neg_drain = F.softplus(-delta, beta=4.0)
+    d30 = F.softplus(gauge - 30.0, beta=4.0)
+    below30_drain = F.softplus(neg_drain - d30, beta=4.0) - F.softplus(-d30, beta=4.0)
+    return gauge + delta + (1.0 - rho_low) * below30_drain
+
+
+class MonotonePiecewiseLinear(nn.Module):
+    """Strictly monotone 4-knot piecewise-linear calibration for Zasa Normal ratings."""
+
+    def __init__(
+        self,
+        knots: tuple[float, ...] = (0.0, 4.0, 8.0, 12.0),
+        init_y0: float = 11.45,
+        init_slope: float = 0.10,
+        min_slope: float = 1e-4,
+    ) -> None:
+        super().__init__()
+        if len(knots) < 2 or any(b <= a for a, b in zip(knots[:-1], knots[1:])):
+            raise ValueError("knots must be strictly increasing with length >= 2")
+        self.register_buffer("knots", torch.tensor(knots, dtype=torch.float32))
+        self.min_slope = float(min_slope)
+        self.y0 = nn.Parameter(torch.tensor(float(init_y0), dtype=torch.float32))
+        raw_init = _inv_softplus(max(init_slope - self.min_slope, 1e-3))
+        self.raw_slopes = nn.Parameter(
+            torch.full((len(knots) + 1,), raw_init, dtype=torch.float32)
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        knots = self.knots.to(dtype=x.dtype, device=x.device)
+        slopes = F.softplus(self.raw_slopes) + self.min_slope
+        out = self.y0 + slopes[0] * torch.clamp(x - knots[0], max=0.0)
+        for i in range(len(knots) - 1):
+            width = knots[i + 1] - knots[i]
+            seg = torch.clamp(x - knots[i], min=0.0)
+            seg = torch.minimum(seg, width)
+            out = out + slopes[i + 1] * seg
+        out = out + slopes[-1] * torch.clamp(x - knots[-1], min=0.0)
+        return out
+
+
+class DifferentiableGaugeSimulator(nn.Module):
+    """Simulate IIDX DP EC/NC/HC/EXH gauges and solve critical skills via IFT."""
+
+    def __init__(
+        self,
+        *,
+        use_stamina: bool = True,
+        bisect_steps: int = 24,
+        s_lo: float = -15.0,
+        s_hi: float = 35.0,
+        clamp_beta: float = 2.0,
+        softmin_tau: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if bisect_steps < 8:
+            raise ValueError("bisect_steps must be >= 8")
+        if s_hi <= s_lo:
+            raise ValueError("s_hi must be > s_lo")
+        self.use_stamina = bool(use_stamina)
+        self.bisect_steps = int(bisect_steps)
+        self.s_lo = float(s_lo)
+        self.s_hi = float(s_hi)
+        self.clamp_beta = float(clamp_beta)
+        self.softmin_tau = float(softmin_tau)
+
+        # Skill-independent stamina/fatigue dynamics.
+        self.d_fat = nn.Parameter(torch.tensor(7.0, dtype=torch.float32))
+        self.raw_tau_rec = nn.Parameter(torch.tensor(_inv_softplus(10.0), dtype=torch.float32))
+        self.raw_gamma_f = nn.Parameter(torch.tensor(_inv_softplus(0.01), dtype=torch.float32))
+
+        # IRT skill-to-miss slope and HCN difficulty offset.
+        self.raw_alpha = nn.Parameter(torch.tensor(_inv_softplus(0.60), dtype=torch.float32))
+        self.delta_hcn = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+
+        # Groove gauge parameters (EC, NC): total-note recovery c_gain / (N + N0).
+        self.raw_c_gain_ec = nn.Parameter(torch.tensor(_inv_softplus(320.0), dtype=torch.float32))
+        self.raw_n0_ec = nn.Parameter(torch.tensor(_inv_softplus(100.0), dtype=torch.float32))
+        self.raw_c_gain_nc = nn.Parameter(torch.tensor(_inv_softplus(260.0), dtype=torch.float32))
+        self.raw_n0_nc = nn.Parameter(torch.tensor(_inv_softplus(100.0), dtype=torch.float32))
+        self.raw_l_ec = nn.Parameter(torch.tensor(_inv_softplus(3.2), dtype=torch.float32))
+        self.raw_dl_nc = nn.Parameter(torch.tensor(_inv_softplus(1.3), dtype=torch.float32))
+        self.raw_h_ec = nn.Parameter(torch.tensor(_inv_softplus(2.0), dtype=torch.float32))
+        self.raw_dh_nc = nn.Parameter(torch.tensor(_inv_softplus(1.5), dtype=torch.float32))
+
+        # Survival gauge parameters (HC, EXH).
+        self.raw_r_hc = nn.Parameter(torch.tensor(_inv_softplus(0.16), dtype=torch.float32))
+        self.raw_r_exh = nn.Parameter(torch.tensor(_inv_softplus(0.16), dtype=torch.float32))
+        self.raw_l_hc = nn.Parameter(torch.tensor(_inv_softplus(7.0), dtype=torch.float32))
+        self.raw_dl_exh = nn.Parameter(torch.tensor(_inv_softplus(7.0), dtype=torch.float32))
+        self.raw_h_hc = nn.Parameter(torch.tensor(_inv_softplus(12.0), dtype=torch.float32))
+        self.raw_dh_exh = nn.Parameter(torch.tensor(_inv_softplus(12.0), dtype=torch.float32))
+        # rho_low in (0.2, 0.9), initialized at ~0.5.
+        self.raw_rho_low = nn.Parameter(torch.tensor(math.log(3.0 / 4.0), dtype=torch.float32))
+
+        # Anchored scale calibration: HC is exact identity; EC/EXH are regularized affine.
+        self.log_a_ec = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.b_ec = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.log_a_exh = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.b_exh = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+        self.zasa_cal = MonotonePiecewiseLinear()
+
+    def _compute_fatigue(self, d_t: Tensor, meta: GaugeMetaBatch) -> tuple[Tensor, Tensor]:
+        if not self.use_stamina:
+            zeros = torch.zeros_like(d_t)
+            return d_t, zeros
+
+        bsz, steps = d_t.shape
+        tau_rec = F.softplus(self.raw_tau_rec) + 2.0
+        gamma_f = F.softplus(self.raw_gamma_f)
+        dt = meta.duration_s.to(dtype=d_t.dtype).clamp(min=1e-3)
+        active = meta.valid & (~meta.is_rest)
+        rate = meta.n_judged.to(dtype=d_t.dtype) / dt.clamp(min=0.25)
+        raw_load = F.softplus(d_t - self.d_fat) * rate
+        load = torch.where(active, raw_load, torch.zeros_like(raw_load))
+        decay = torch.exp(-dt / tau_rec)
+
+        f_prev = torch.zeros(bsz, dtype=d_t.dtype, device=d_t.device)
+        f_list: list[Tensor] = []
+        for t in range(steps):
+            f_cand = decay[:, t] * f_prev + (1.0 - decay[:, t]) * load[:, t]
+            f_curr = torch.where(meta.valid[:, t], f_cand, f_prev)
+            f_list.append(f_curr)
+            f_prev = f_curr
+        fatigue = torch.stack(f_list, dim=1)
+        d_eff = d_t + gamma_f * fatigue
+        return d_eff, fatigue
+
+    def _irt_counts(
+        self, s: Tensor, d_eff: Tensor, meta: GaugeMetaBatch
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        alpha = F.softplus(self.raw_alpha) + 1e-3
+        active = meta.valid & (~meta.is_rest)
+        n_j = torch.where(
+            active, meta.n_judged.to(dtype=d_eff.dtype), torch.zeros_like(d_eff)
+        )
+        hcn_s = torch.where(
+            active, meta.hcn_lane_s.to(dtype=d_eff.dtype), torch.zeros_like(d_eff)
+        )
+        s_col = s[:, None]
+        p_miss = torch.sigmoid(alpha * (d_eff - s_col))
+        hits = n_j * (1.0 - p_miss)
+        misses = n_j * p_miss
+        hcn_fail = hcn_s * torch.sigmoid(alpha * (d_eff + self.delta_hcn - s_col))
+        return hits, misses, hcn_fail
+
+    def simulate_gauge(
+        self,
+        gauge: str,
+        s: Tensor,
+        d_eff: Tensor,
+        meta: GaugeMetaBatch,
+    ) -> tuple[Tensor, Tensor]:
+        """Simulate `(margin, trajectory)` for one gauge at candidate skills `s (B,)`."""
+        hits, misses, hcn_fail = self._irt_counts(s, d_eff, meta)
+        bsz, steps = d_eff.shape
+        total_n = meta.chart_total_judged.to(dtype=d_eff.dtype).clamp(min=1.0)
+        active = meta.valid & (~meta.is_rest)
+
+        if gauge in ("ec", "nc"):
+            l_ec = F.softplus(self.raw_l_ec) + 0.1
+            h_ec = F.softplus(self.raw_h_ec)
+            if gauge == "ec":
+                r = (F.softplus(self.raw_c_gain_ec) + 1.0) / (
+                    total_n + F.softplus(self.raw_n0_ec) + 1.0
+                )
+                l_val, h_val = l_ec, h_ec
+            else:
+                r = (F.softplus(self.raw_c_gain_nc) + 1.0) / (
+                    total_n + F.softplus(self.raw_n0_nc) + 1.0
+                )
+                l_val = l_ec + F.softplus(self.raw_dl_nc)
+                h_val = h_ec + F.softplus(self.raw_dh_nc)
+
+            delta = r[:, None] * hits - l_val * misses - h_val * hcn_fail
+            g = torch.full((bsz,), 22.0, dtype=d_eff.dtype, device=d_eff.device)
+            traj: list[Tensor] = []
+            for t in range(steps):
+                g_cand = _soft_clamp(g + delta[:, t], 2.0, 100.0, self.clamp_beta)
+                g = torch.where(active[:, t], g_cand, g)
+                traj.append(g)
+            traj_t = torch.stack(traj, dim=1)
+            return g - 80.0, traj_t
+
+        if gauge in ("hc", "exh"):
+            l_hc = F.softplus(self.raw_l_hc) + 0.1
+            h_hc = F.softplus(self.raw_h_hc)
+            if gauge == "hc":
+                r_val = F.softplus(self.raw_r_hc) + 1e-3
+                l_val, h_val = l_hc, h_hc
+                use_relief = True
+                rho_low = 0.2 + 0.7 * torch.sigmoid(self.raw_rho_low)
+            else:
+                r_val = F.softplus(self.raw_r_exh) + 1e-3
+                l_val = l_hc + F.softplus(self.raw_dl_exh)
+                h_val = h_hc + F.softplus(self.raw_dh_exh)
+                use_relief = False
+                rho_low = torch.ones((), dtype=d_eff.dtype, device=d_eff.device)
+
+            delta = r_val * hits - l_val * misses - h_val * hcn_fail
+            g = torch.full((bsz,), 100.0, dtype=d_eff.dtype, device=d_eff.device)
+            traj = []
+            for t in range(steps):
+                if use_relief:
+                    g_step = hc_low_life_step(g, delta[:, t], rho_low)
+                else:
+                    g_step = g + delta[:, t]
+                g_cand = _soft_min(g_step, 100.0, self.clamp_beta)
+                g = torch.where(active[:, t], g_cand, g)
+                traj.append(g)
+            traj_t = torch.stack(traj, dim=1)
+
+            has_active = active.any(dim=1, keepdim=True)
+            eff_mask = torch.where(has_active, active, meta.valid)
+            masked_g = torch.where(eff_mask, traj_t, torch.full_like(traj_t, 1e4))
+            tau = self.softmin_tau
+            margin = -tau * torch.logsumexp(-masked_g / tau, dim=1)
+            return margin, traj_t
+
+        raise ValueError(f"Unknown simulation gauge {gauge!r}")
+
+    def _solve_critical_skill(
+        self,
+        margin_fn: Callable[[Tensor], Tensor],
+        batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> Tensor:
+        with torch.no_grad():
+            lo = torch.full((batch_size,), self.s_lo, dtype=dtype, device=device)
+            hi = torch.full((batch_size,), self.s_hi, dtype=dtype, device=device)
+            # Auto-expand bracket if a synthetic or extreme chart sits outside [s_lo, s_hi].
+            for _ in range(4):
+                m_lo = margin_fn(lo)
+                m_hi = margin_fn(hi)
+                width = hi - lo
+                lo = torch.where(m_lo >= 0.0, lo - width, lo)
+                hi = torch.where(m_hi <= 0.0, hi + width, hi)
+                if (m_lo < 0.0).all() and (m_hi > 0.0).all():
+                    break
+            for _ in range(self.bisect_steps):
+                mid = 0.5 * (lo + hi)
+                m_mid = margin_fn(mid)
+                hi = torch.where(m_mid >= 0.0, mid, hi)
+                lo = torch.where(m_mid < 0.0, mid, lo)
+            s_det = 0.5 * (lo + hi)
+
+        if not torch.is_grad_enabled():
+            return s_det
+
+        # One-step Implicit Function Theorem differentiation at the root s_det.
+        s_var = s_det.detach().requires_grad_(True)
+        m = margin_fn(s_var)
+        dm_ds = torch.autograd.grad(
+            m.sum(), s_var, retain_graph=True, create_graph=False
+        )[0].clamp(min=1e-4)
+        return s_det - (m - m.detach()) / dm_ds.detach()
+
+    def calibration_reg_loss(self) -> Tensor:
+        """L2 anchor keeping EC/EXH affine calibrations close to identity."""
+        a_ec = torch.exp(self.log_a_ec)
+        a_exh = torch.exp(self.log_a_exh)
+        return (a_ec - 1.0) ** 2 + self.b_ec ** 2 + (a_exh - 1.0) ** 2 + self.b_exh ** 2
+
+    def forward(
+        self,
+        d_t: Tensor,
+        meta: GaugeMetaBatch,
+        *,
+        return_trajectories: bool = False,
+    ) -> GaugeSimOutput:
+        if d_t.ndim != 2:
+            raise ValueError(f"Expected d_t shape (B, T), got {tuple(d_t.shape)}")
+        bsz = d_t.shape[0]
+        d_eff, fatigue = self._compute_fatigue(d_t, meta)
+
+        s_star: dict[str, Tensor] = {}
+        trajs: dict[str, Tensor] | None = {} if return_trajectories else None
+
+        for gauge in SIM_GAUGE_NAMES:
+            def _margin(s_cand: Tensor, g_name: str = gauge) -> Tensor:
+                m_val, _ = self.simulate_gauge(g_name, s_cand, d_eff, meta)
+                return m_val
+
+            s_g = self._solve_critical_skill(_margin, bsz, d_eff.dtype, d_eff.device)
+            s_star[gauge] = s_g
+            if trajs is not None:
+                with torch.no_grad():
+                    _, tr = self.simulate_gauge(gauge, s_g.detach(), d_eff.detach(), meta)
+                trajs[gauge] = tr
+
+        pred = {
+            "hc": s_star["hc"],
+            "ec": torch.exp(self.log_a_ec) * s_star["ec"] + self.b_ec,
+            "exh": torch.exp(self.log_a_exh) * s_star["exh"] + self.b_exh,
+            "zasa": self.zasa_cal(s_star["nc"]),
+        }
+        return GaugeSimOutput(
+            d_eff=d_eff,
+            fatigue=fatigue,
+            s_star=s_star,
+            pred=pred,
+            trajectories=trajs,
+        )
