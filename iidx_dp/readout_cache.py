@@ -5,13 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from iidx_dp.corpus import Corpus
-from iidx_dp.dp_model import DPFusionModel
-from iidx_dp.dp_readout import (
-    DPReadoutCalibrator,
-    fit_dp_readout_from_corpus,
-)
+
+if TYPE_CHECKING:
+    from iidx_dp.dp_model import DPFusionModel
+    from iidx_dp.dp_readout import DPReadoutCalibrator
 
 RATE_POLICY: str = "group_span_250ms_v1"
 CALIBRATOR_CACHE_SCHEMA_VERSION: int = 2
@@ -98,6 +98,12 @@ def load_or_fit_dp_calibrator(
     device: str = "cpu",
 ) -> DPReadoutCalibrator:
     """Load a provenance-verified calibrator or fit and persist a new one."""
+    # Keep torch-dependent DP modules lazy so pure index helpers never import torch.
+    from iidx_dp.dp_readout import (
+        DPReadoutCalibrator,
+        fit_dp_readout_from_corpus,
+    )
+
     checkpoint_path = Path(checkpoint_path)
     cache_path = Path(cache_path)
     ckpt_sha = sha256_file(checkpoint_path)

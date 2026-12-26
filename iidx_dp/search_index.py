@@ -9,6 +9,7 @@ the 3-axis schema with the full 24-dim `dp_explicit` axis.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -17,7 +18,15 @@ from typing import Any, Mapping
 import numpy as np
 
 from iidx_dp.corpus import SealedSplitError
-from iidx_dp.readout_cache import sha256_file
+
+
+def _sha256_file(path: Path) -> str:
+    """Return the lowercase SHA-256 hex digest of a file's bytes."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 INDEX_SCHEMA_VERSION: int = 2
 AXES_4: tuple[str, ...] = ("hand_pattern", "dp_coord", "dp_hold", "dp_sync")
@@ -68,7 +77,7 @@ class SearchIndex:
 
         expected_sha = meta.get("index_sha256")
         if expected_sha is not None:
-            actual_sha = sha256_file(self.root / "index.npz")
+            actual_sha = _sha256_file(self.root / "index.npz")
             if actual_sha != expected_sha:
                 raise ValueError(f"Index {self.root} index.npz SHA-256 mismatch")
 

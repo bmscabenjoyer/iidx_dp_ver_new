@@ -121,10 +121,14 @@ def _five_axes(enc: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
 
 
 def _fixed_passages_as_segments(
-    ev: ChartEvents, cfg: SegmentationConfig, stride_bars: int
+    ev: ChartEvents,
+    cfg: SegmentationConfig,
+    stride_bars: int,
+    *,
+    min_events: int = 8,
 ) -> list[ChartSegment]:
     specs = extract_bar_passages(
-        ev, bars=4, stride_bars=int(stride_bars), min_events=8
+        ev, bars=4, stride_bars=int(stride_bars), min_events=int(min_events)
     )
     segments: list[ChartSegment] = []
     for k, spec in enumerate(specs):
@@ -185,7 +189,9 @@ def index_chart_segments(
         raise ValueError("stride_bars must be positive")
 
     if passage_mode == "fixed":
-        all_segs = _fixed_passages_as_segments(ev, cfg, stride_bars)
+        all_segs = _fixed_passages_as_segments(
+            ev, cfg, stride_bars, min_events=min_events
+        )
         keep_segs = all_segs
     else:
         all_segs, _, _ = segment_chart(ev, model, calibrator, cfg)

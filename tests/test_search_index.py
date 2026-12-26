@@ -6,6 +6,8 @@ import json
 import math
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import unittest
 from tempfile import TemporaryDirectory
 
@@ -354,6 +356,90 @@ class TestSearchIndex(unittest.TestCase):
                 idx.score_query(0, weights={"hand_pattern": 0.0}, axis_mode="split")
             with self.assertRaises(ValueError):
                 idx.score_query(0, axis_mode="invalid")
+
+    def test_search_index_imports_without_torch(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys\n"
+            "import iidx_dp.search_index\n"
+            "import iidx_dp.readout_cache\n"
+            "assert 'torch' not in sys.modules, 'torch was imported'\n"
+            "print('ok')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "ok")
+
+    def test_fixed_passage_mode_honors_min_events(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sparse_beats = np.concatenate(
+                [np.arange(0.0, 4.5, 0.5, dtype=np.float64), np.array([16.0])]
+            )
+            sparse_lanes = np.zeros((len(sparse_beats), RAW_DP_LANES), dtype=np.uint8)
+            for i in range(len(sparse_beats)):
+                sparse_lanes[i, 1 + (i % 7)] = int(TAP)
+            sparse_times = sparse_beats * 60_000.0 / 150.0
+            sparse_meta = _make_row(
+                "sparse", "gs", "val", "Sparse", len(sparse_beats)
+            )
+            sparse_meta.update(
+                total_ms=float(sparse_times[-1]),
+                duration_ms=float(sparse_times[-1]),
+                bpm_min=150.0,
+                bpm_max=150.0,
+            )
+            corpus_dir = _write_synthetic_corpus(
+                root / "corpus",
+                [
+                    _chart_tuple("tr0", "gt", "train", bpm=150.0, n_beats=32, phase=0),
+                    (
+                        sparse_meta,
+                        sparse_lanes,
+                        sparse_times,
+                        sparse_beats,
+                        np.array([0.0], dtype=np.float64),
+                        np.array([150.0], dtype=np.float64),
+                    ),
+                ],
+            )
+            corpus = Corpus.open(corpus_dir, allow_test=False)
+            ckpt = _write_tiny_checkpoint(root / "tiny.pt", corpus.fingerprint)
+
+            counts: dict[int, list[int]] = {}
+            for min_events in (1, 5):
+                out_dir = root / f"fixed_min{min_events}"
+                build_segmented_search_index(
+                    corpus_dir,
+                    ckpt,
+                    out_dir,
+                    splits=("train", "val"),
+                    levels=(12,),
+                    center_crops=2,
+                    passage_mode="fixed",
+                    stride_bars=2,
+                    min_events=min_events,
+                    log_every=100,
+                )
+                meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+                sparse_events = [
+                    int(rec["n_events"])
+                    for rec in meta["records"]
+                    if rec["chart_id"] == "sparse"
+                ]
+                counts[min_events] = sparse_events
+                self.assertTrue(sparse_events)
+                for n_events in sparse_events:
+                    self.assertGreaterEqual(n_events, min_events)
+
+            self.assertGreater(sum(counts[1]), sum(counts[5]))
+            self.assertTrue(any(n < 5 for n in counts[1]))
+            self.assertFalse(any(n < 5 for n in counts[5]))
 
     def test_build_fixed_and_segmented_index_v2_roundtrip(self) -> None:
         with TemporaryDirectory() as tmp:
