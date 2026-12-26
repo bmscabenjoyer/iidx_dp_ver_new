@@ -76,11 +76,12 @@ def hc_low_life_step(
 ) -> Tensor:
     """Apply smooth, strictly monotone HARD 30% low-life damage relief.
 
-    For `delta >= 0`, `below30_drain == 0` identically (no spurious recovery boost).
-    For `delta < 0`, damage spent below 30% is scaled by `rho_low` while keeping
+    Uses exact `relu(-delta)` so `delta >= 0` produces `below30_drain == 0`
+    identically (zero artificial recovery on zero or positive steps). For
+    `delta < 0`, damage spent below 30% is scaled by `rho_low` while keeping
     both `d(next_g)/d(gauge)` and `d(next_g)/d(delta)` strictly in `[rho_low, 1]`.
     """
-    neg_drain = F.softplus(-delta, beta=4.0)
+    neg_drain = F.relu(-delta)
     d30 = F.softplus(gauge - 30.0, beta=4.0)
     below30_drain = F.softplus(neg_drain - d30, beta=4.0) - F.softplus(-d30, beta=4.0)
     return gauge + delta + (1.0 - rho_low) * below30_drain
@@ -311,31 +312,42 @@ class DifferentiableGaugeSimulator(nn.Module):
             lo = torch.full((batch_size,), self.s_lo, dtype=dtype, device=device)
             hi = torch.full((batch_size,), self.s_hi, dtype=dtype, device=device)
             # Auto-expand bracket if a synthetic or extreme chart sits outside [s_lo, s_hi].
+            m_lo = margin_fn(lo)
+            m_hi = margin_fn(hi)
             for _ in range(4):
-                m_lo = margin_fn(lo)
-                m_hi = margin_fn(hi)
+                if (m_lo < 0.0).all() and (m_hi > 0.0).all():
+                    break
                 width = hi - lo
                 lo = torch.where(m_lo >= 0.0, lo - width, lo)
                 hi = torch.where(m_hi <= 0.0, hi + width, hi)
-                if (m_lo < 0.0).all() and (m_hi > 0.0).all():
-                    break
+                m_lo = margin_fn(lo)
+                m_hi = margin_fn(hi)
+            bracketed = (m_lo < 0.0) & (m_hi > 0.0)
             for _ in range(self.bisect_steps):
                 mid = 0.5 * (lo + hi)
                 m_mid = margin_fn(mid)
                 hi = torch.where(m_mid >= 0.0, mid, hi)
                 lo = torch.where(m_mid < 0.0, mid, lo)
-            s_det = 0.5 * (lo + hi)
+            # Bound unbracketed degenerate charts (e.g. 1-note charts) to [s_lo, s_hi]
+            # instead of returning an arbitrary expanded endpoint.
+            unbracketed_val = torch.where(
+                m_lo >= 0.0,
+                torch.full_like(lo, self.s_lo),
+                torch.full_like(hi, self.s_hi),
+            )
+            s_det = torch.where(bracketed, 0.5 * (lo + hi), unbracketed_val)
 
-        if not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() or not bool(bracketed.any()):
             return s_det
 
-        # One-step Implicit Function Theorem differentiation at the root s_det.
+        # One-step Implicit Function Theorem differentiation at bracketed roots only.
         s_var = s_det.detach().requires_grad_(True)
         m = margin_fn(s_var)
         dm_ds = torch.autograd.grad(
             m.sum(), s_var, retain_graph=True, create_graph=False
         )[0].clamp(min=1e-4)
-        return s_det - (m - m.detach()) / dm_ds.detach()
+        s_ift = s_det - (m - m.detach()) / dm_ds.detach()
+        return torch.where(bracketed, s_ift, s_det)
 
     def calibration_reg_loss(self) -> Tensor:
         """L2 anchor keeping EC/EXH affine calibrations close to identity."""

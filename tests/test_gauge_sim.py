@@ -45,11 +45,12 @@ def _make_meta(
 class TestGaugeSimulator(unittest.TestCase):
     def test_hc_low_life_step_monotonicity_and_zero_spurious_gain(self) -> None:
         rho = torch.tensor(0.5, dtype=torch.float64)
-        # Positive delta below 30% should not receive any spurious bonus.
+        # Zero and small positive deltas below 30% must produce ZERO artificial gain.
         g_low = torch.tensor([15.0], dtype=torch.float64)
-        d_pos = torch.tensor([5.0], dtype=torch.float64)
-        next_pos = hc_low_life_step(g_low, d_pos, rho)
-        self.assertAlmostEqual(float(next_pos.item()), 20.0, places=5)
+        for delta_val in (0.0, 0.05, 5.0):
+            d_pos = torch.tensor([delta_val], dtype=torch.float64)
+            next_pos = hc_low_life_step(g_low, d_pos, rho)
+            self.assertAlmostEqual(float(next_pos.item()), 15.0 + delta_val, places=10)
 
         # Large negative delta well below 30% should scale by ~rho_low = 0.5
         # (within the tiny O(log(2)/(2*beta)) smoothing offset).
@@ -251,6 +252,20 @@ class TestGaugeSimulator(unittest.TestCase):
         xs = torch.linspace(-5.0, 20.0, 50)
         ys = cal(xs)
         self.assertTrue(bool((ys[1:] > ys[:-1]).all()))
+
+    def test_unbracketed_one_note_chart_is_bounded_and_finite(self) -> None:
+        sim = DifferentiableGaugeSimulator(use_stamina=False)
+        d_t = torch.tensor([[8.0]], requires_grad=True)
+        meta = _make_meta([1.0], duration_s=[1.0])
+        out = sim(d_t, meta)
+        for g in ("ec", "nc", "hc", "exh"):
+            val = float(out.s_star[g].item())
+            self.assertTrue(sim.s_lo <= val <= sim.s_hi, f"{g} unbounded: {val}")
+        # Backward must remain finite (zero gradient on unbracketed root).
+        loss = sum(out.pred.values()).sum()
+        if loss.requires_grad:
+            loss.backward()
+            self.assertTrue(d_t.grad is None or bool(torch.isfinite(d_t.grad).all()))
 
 
 if __name__ == "__main__":
