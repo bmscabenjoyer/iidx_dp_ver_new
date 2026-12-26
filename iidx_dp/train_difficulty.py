@@ -572,12 +572,17 @@ def _fit_model(
                 continue
             opt.zero_grad(set_to_none=True)
             _, out = model(batch)
+            if not any(
+                bool((masks[g] & out.has_gauge_updates).any()) for g in masks
+            ):
+                continue
             loss, _ = multi_gauge_loss(
                 out.pred,
                 targets,
                 masks,
                 scaler.target_std,
                 cal_reg=model.calibration_reg_loss(),
+                has_gauge_updates=out.has_gauge_updates,
             )
             if not loss.requires_grad:
                 continue
@@ -598,6 +603,7 @@ def _fit_model(
                     stop_masks,
                     scaler.target_std,
                     cal_reg=model.calibration_reg_loss(),
+                    has_gauge_updates=stop_out.has_gauge_updates,
                 )
                 v_val = float(stop_loss.item())
             if v_val < best_loss - 1e-5:

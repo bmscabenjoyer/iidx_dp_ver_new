@@ -292,6 +292,96 @@ class TestTrainDifficulty(unittest.TestCase):
             self.assertEqual(len(det["trajectories"]["hc"]), len(det["subunit_start_ms"]))
             self.assertEqual(len(det["segment_rollup"]), len(det["segments"]))
 
+    def test_zero_update_chart_contributes_no_gradient_or_stop_loss(self) -> None:
+        def _zero_update_chart(labels: dict[str, float]) -> ChartDifficultyCache:
+            base = _dummy_cache_chart(99, "gz")
+            t = len(base.n_judged)
+            return replace(
+                base,
+                labels=labels,
+                n_judged=np.zeros(t, dtype=np.float32),
+                hcn_lane_s=np.zeros(t, dtype=np.float32),
+                chart_total_judged=0.0,
+            )
+
+        low_labels = {"ec": 1.0, "hc": 2.0, "exh": 3.0, "zasa": 1.0}
+        high_labels = {"ec": 50.0, "hc": 60.0, "exh": 70.0, "zasa": 50.0}
+        zero_a = _zero_update_chart(low_labels)
+        zero_b = _zero_update_chart(high_labels)
+        fit_kwargs = dict(
+            stop_charts=None,
+            seed=7,
+            epochs=2,
+            schedule_epochs=2,
+            batch_size=1,
+            scorer_lr=1e-3,
+            sim_lr=1e-2,
+            patience=1,
+            bisect_steps=18,
+            device="cpu",
+        )
+
+        # A zero-update-only training fold performs no optimizer step.
+        model_a, _, _, _, steps_a = td._fit_model("B2", [zero_a], **fit_kwargs)
+        self.assertEqual(steps_a, 0)
+        torch.manual_seed(7)
+        fresh, _ = td.build_variant_model(
+            "B2", c_hand=16, c_dp=32, bisect_steps=18
+        )
+        for key, value in model_a.state_dict().items():
+            self.assertTrue(torch.equal(value, fresh.state_dict()[key]), msg=key)
+
+        # Changing labels on a zero-update chart does not change training weights.
+        normal = [_dummy_cache_chart(i, f"g{i}") for i in range(2)]
+        trained_kwargs = dict(fit_kwargs, batch_size=3)
+        orig_fit = td.FoldScaler.fit
+
+        def _fixed_scaler_fit(charts, **kwargs):
+            # Keep target_std fixed so the comparison isolates loss gradients.
+            return orig_fit(normal, **kwargs)
+
+        with mock.patch.object(
+            td.FoldScaler, "fit", side_effect=_fixed_scaler_fit
+        ):
+            model_x, _, _, _, steps_x = td._fit_model(
+                "B2", [*normal, zero_a], **trained_kwargs
+            )
+            model_y, _, _, _, steps_y = td._fit_model(
+                "B2", [*normal, zero_b], **trained_kwargs
+            )
+        self.assertGreater(steps_x, 0)
+        self.assertEqual(steps_x, steps_y)
+        for key, value in model_x.state_dict().items():
+            self.assertTrue(
+                torch.equal(value, model_y.state_dict()[key]), msg=key
+            )
+
+        # Early-stopping validation loss also ignores zero-update chart labels.
+        orig_loss = td.multi_gauge_loss
+        stop_losses: dict[str, list[float]] = {}
+        for name, stop_chart in (("low", zero_a), ("high", zero_b)):
+            observed: list[float] = []
+
+            def _spy(pred, targets, masks, target_std, **kwargs):
+                self.assertIsNotNone(kwargs.get("has_gauge_updates"))
+                loss, parts = orig_loss(
+                    pred, targets, masks, target_std, **kwargs
+                )
+                if masks["ec"].shape[0] == 1:
+                    observed.append(float(loss.detach().item()))
+                return loss, parts
+
+            with mock.patch.object(td, "multi_gauge_loss", side_effect=_spy):
+                td._fit_model(
+                    "B2",
+                    normal,
+                    **dict(trained_kwargs, stop_charts=[stop_chart]),
+                )
+            self.assertEqual(len(observed), fit_kwargs["epochs"])
+            self.assertTrue(all(v == 0.0 for v in observed), observed)
+            stop_losses[name] = observed
+        self.assertEqual(stop_losses["low"], stop_losses["high"])
+
 
     def test_fixed_protocol_never_selects_on_outer_holdout(self) -> None:
         tr_charts = [_dummy_cache_chart(i, f"g{i}") for i in range(6)]
