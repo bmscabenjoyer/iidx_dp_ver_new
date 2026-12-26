@@ -1,31 +1,38 @@
-"""Build a segmented variable-length search index over non-test IIDX DP charts.
+"""Build a variable-length or fixed-passage DP search index over non-test charts.
 
-Matches the 4-axis search schema (`hand_pattern`, `dp_coord`, `dp_hold`, `dp_sync`)
-plus combined `dp_explicit` and rich per-segment metadata, while keeping `test`
+Matches the schema-v2 search index (`hand_pattern`, `dp_coord`, `dp_explicit`,
+`dp_hold`, `dp_sync`) plus rich per-passage metadata, while keeping `test`
 strictly sealed (`allow_test=False`) and fitting calibration on `train` only.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import asdict
-import hashlib
 import json
 import math
 from pathlib import Path
 import time
+from typing import Any
 
 import numpy as np
 import torch
 
-from iidx_dp.corpus import ChartEvents, Corpus
+from iidx_dp.corpus import (
+    HAND_COLUMNS,
+    HOLD_END,
+    HOLD_START,
+    TAP,
+    ChartEvents,
+    Corpus,
+)
 from iidx_dp.dp_masking import extract_dp_window
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import (
     DP_COORD_LAYERS,
     DPReadoutCalibrator,
     dp_explicit_features,
-    fit_dp_readout_from_corpus,
 )
 from iidx_dp.dp_segmentation import (
     ChartSegment,
@@ -37,6 +44,15 @@ from iidx_dp.dp_segmentation import (
 from iidx_dp.eval_dp_retrieval import load_dp_model
 from iidx_dp.hand_readout import _l2_normalize
 from iidx_dp.preview_segmentation import summarize_segmentation_stats
+from iidx_dp.readout_cache import (
+    BOUNDARY_POLICY_VERSION,
+    default_calibrator_path,
+    dp_calibrator_key,
+    load_or_fit_dp_calibrator,
+    sha256_file,
+)
+from iidx_dp.search_index import INDEX_SCHEMA_VERSION
+from iidx_dp.time_grid import extract_bar_passages
 
 INDEX_AXES: tuple[str, ...] = (
     "hand_pattern",
@@ -45,6 +61,105 @@ INDEX_AXES: tuple[str, ...] = (
     "dp_sync",
     "dp_explicit",
 )
+PASSAGE_MODES: tuple[str, ...] = ("fixed", "segmented")
+CALIBRATOR_SEED: int = 20261226
+
+
+def compute_async_stats(
+    ev: ChartEvents, start_event_idx: int, end_event_idx: int
+) -> tuple[float, int, int]:
+    """Return `(async_fraction, n1, n2)` over `[start_event_idx, end_event_idx)`.
+
+    A pair of opposite-hand events is synchronous when their nearest physical
+    timestamps are within 18.0 ms (inclusive); strictly greater than 18.0 ms is
+    asynchronous. The denominator counts both sides' active event rows.
+    """
+    lo = max(0, int(start_event_idx))
+    hi = min(len(ev.times_ms), int(end_event_idx))
+    if hi <= lo:
+        return 0.0, 0, 0
+
+    active_bits = int(TAP | HOLD_START | HOLD_END)
+    lanes = ev.lanes[lo:hi]
+    m1 = ((lanes[:, HAND_COLUMNS[0]] & active_bits) != 0).any(axis=1)
+    m2 = ((lanes[:, HAND_COLUMNS[1]] & active_bits) != 0).any(axis=1)
+    times = ev.times_ms[lo:hi].astype(np.float64)
+    t1 = times[m1]
+    t2 = times[m2]
+    n1 = int(len(t1))
+    n2 = int(len(t2))
+    if n1 == 0 or n2 == 0:
+        return 0.0, n1, n2
+
+    dist = np.abs(t1[:, None] - t2[None, :])
+    min_dist_1 = dist.min(axis=1)
+    min_dist_2 = dist.min(axis=0)
+    n_async = int((min_dist_1 > 18.0).sum() + (min_dist_2 > 18.0).sum())
+    return float(n_async / (n1 + n2)), n1, n2
+
+
+def _empty_axes() -> dict[str, np.ndarray]:
+    return {
+        "hand_pattern": np.zeros((0, 0), dtype=np.float32),
+        "dp_coord": np.zeros((0, 0), dtype=np.float32),
+        "dp_hold": np.zeros((0, 16), dtype=np.float32),
+        "dp_sync": np.zeros((0, 8), dtype=np.float32),
+        "dp_explicit": np.zeros((0, 24), dtype=np.float32),
+    }
+
+
+def _five_axes(enc: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Derive independently L2-normalized 16-dim hold and 8-dim sync axes."""
+    exp_24 = enc["dp_explicit"].astype(np.float64)
+    return {
+        "hand_pattern": enc["hand_pattern"].astype(np.float32, copy=False),
+        "dp_coord": enc["dp_coord"].astype(np.float32, copy=False),
+        "dp_explicit": enc["dp_explicit"].astype(np.float32, copy=False),
+        "dp_hold": _l2_normalize(exp_24[:, :16]).astype(np.float32),
+        "dp_sync": _l2_normalize(exp_24[:, 16:]).astype(np.float32),
+    }
+
+
+def _fixed_passages_as_segments(
+    ev: ChartEvents, cfg: SegmentationConfig, stride_bars: int
+) -> list[ChartSegment]:
+    specs = extract_bar_passages(
+        ev, bars=4, stride_bars=int(stride_bars), min_events=8
+    )
+    segments: list[ChartSegment] = []
+    for k, spec in enumerate(specs):
+        c1, c2 = extract_dp_window(ev, spec.start_ms, spec.end_ms)
+        has_hold = bool(
+            c1.holds.any()
+            or c2.holds.any()
+            or c1.active_hold_at_start.any()
+            or c2.active_hold_at_start.any()
+        )
+        dur_ms = float(spec.end_ms - spec.start_ms)
+        dur_s = max(dur_ms / 1000.0, 1e-3)
+        eff_bpm = 60_000.0 * (spec.end_beat - spec.start_beat) / max(dur_ms, 1e-6)
+        segments.append(
+            ChartSegment(
+                segment_index=k,
+                unit_start=k,
+                unit_end=k + 1,
+                start_beat=float(spec.start_beat),
+                end_beat=float(spec.end_beat),
+                start_ms=float(spec.start_ms),
+                end_ms=float(spec.end_ms),
+                n_events=int(spec.n_active_events),
+                events_per_sec=float(spec.n_active_events / dur_s),
+                eff_bpm=float(eff_bpm),
+                has_hold=has_hold,
+                is_rest=False,
+                split_reason="fixed",
+                boundary_score=0.0,
+                axis_deltas={},
+                start_event_idx=int(spec.start_event_idx),
+                end_event_idx=int(spec.end_event_idx),
+            )
+        )
+    return segments
 
 
 def index_chart_segments(
@@ -58,26 +173,30 @@ def index_chart_segments(
     cfg: SegmentationConfig,
     min_events: int = 1,
     include_hold_only: bool = True,
+    passage_mode: str = "segmented",
+    stride_bars: int = 2,
 ) -> tuple[list[ChartSegment], list[dict], dict[str, np.ndarray]]:
-    """Segment one chart and encode all eligible active segments into L2-normalized axes."""
+    """Segment/slice one chart and encode passages into five L2-normalized axes."""
     if split not in ("train", "val"):
         raise ValueError(f"split must be 'train' or 'val' (test is sealed), got {split!r}")
-    all_segs, _, _ = segment_chart(ev, model, calibrator, cfg)
-    keep_segs = [
-        s
-        for s in all_segs
-        if (not s.is_rest)
-        and (s.n_events >= min_events or (include_hold_only and s.has_hold))
-    ]
+    if passage_mode not in PASSAGE_MODES:
+        raise ValueError(f"passage_mode must be one of {PASSAGE_MODES}, got {passage_mode!r}")
+    if stride_bars < 1:
+        raise ValueError("stride_bars must be positive")
+
+    if passage_mode == "fixed":
+        all_segs = _fixed_passages_as_segments(ev, cfg, stride_bars)
+        keep_segs = all_segs
+    else:
+        all_segs, _, _ = segment_chart(ev, model, calibrator, cfg)
+        keep_segs = [
+            s
+            for s in all_segs
+            if (not s.is_rest)
+            and (s.n_events >= min_events or (include_hold_only and s.has_hold))
+        ]
     if not keep_segs:
-        empty = {
-            "hand_pattern": np.zeros((0, 0), dtype=np.float32),
-            "dp_coord": np.zeros((0, 0), dtype=np.float32),
-            "dp_hold": np.zeros((0, 16), dtype=np.float32),
-            "dp_sync": np.zeros((0, 8), dtype=np.float32),
-            "dp_explicit": np.zeros((0, 24), dtype=np.float32),
-        }
-        return all_segs, [], empty
+        return all_segs, [], _empty_axes()
 
     enc = encode_segments(
         ev,
@@ -87,17 +206,7 @@ def index_chart_segments(
         window_ms=cfg.window_ms,
         stride_ms=cfg.stride_ms,
     )
-    # Derive independently L2-normalized 16-dim hold and 8-dim sync axes matching dp12_search_index.
-    exp_24 = enc["dp_explicit"].astype(np.float64)
-    dp_hold = _l2_normalize(exp_24[:, :16]).astype(np.float32)
-    dp_sync = _l2_normalize(exp_24[:, 16:]).astype(np.float32)
-    axes = {
-        "hand_pattern": enc["hand_pattern"],
-        "dp_coord": enc["dp_coord"],
-        "dp_hold": dp_hold,
-        "dp_sync": dp_sync,
-        "dp_explicit": enc["dp_explicit"],
-    }
+    axes = _five_axes(enc)
 
     records: list[dict] = []
     title = str(meta_row.get("title", ev.chart_id))
@@ -109,10 +218,12 @@ def index_chart_segments(
         c1, c2 = extract_dp_window(ev, seg.start_ms, seg.end_ms)
         dp_in = _safe_unmasked_dp(c1, c2)
         raw_exp = dp_explicit_features(dp_in)
-        n1 = len(c1.taps)
-        n2 = len(c2.taps)
+        async_fraction, n1, n2 = compute_async_stats(
+            ev, seg.start_event_idx, seg.end_event_idx
+        )
         records.append(
             {
+                "passage_mode": passage_mode,
                 "split": split,
                 "chart_idx": int(chart_idx),
                 "chart_id": ev.chart_id,
@@ -130,10 +241,14 @@ def index_chart_segments(
                 "start_ms": float(seg.start_ms),
                 "end_ms": float(seg.end_ms),
                 "duration_ms": float(seg.duration_ms),
+                "start_event_idx": int(seg.start_event_idx),
+                "end_event_idx": int(seg.end_event_idx),
                 "bpm": round(float(seg.eff_bpm), 2),
+                "eff_bpm": float(seg.eff_bpm),
                 "log_bpm": float(math.log(max(seg.eff_bpm, 1.0))),
                 "n1": int(n1),
                 "n2": int(n2),
+                "async_fraction": float(async_fraction),
                 "n_events": int(seg.n_events),
                 "events_per_sec": round(float(seg.events_per_sec), 3),
                 "has_hold": bool(seg.has_hold),
@@ -162,48 +277,100 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--center-crops", type=int, default=512)
     parser.add_argument("--calibrator-cache", type=Path)
     parser.add_argument("--log-every", type=int, default=50)
+    parser.add_argument(
+        "--passage-mode", choices=PASSAGE_MODES, default="segmented"
+    )
+    parser.add_argument("--stride-bars", type=int, default=2)
     args = parser.parse_args(argv)
-    if args.min_events < 0 or args.center_crops < 1 or args.log_every < 1:
-        parser.error("min-events must be >= 0; center-crops and log-every must be >= 1")
+    if (
+        args.min_events < 0
+        or args.center_crops < 1
+        or args.log_every < 1
+        or args.stride_bars < 1
+    ):
+        parser.error(
+            "min-events must be >= 0; center-crops, log-every, and stride-bars must be >= 1"
+        )
     return args
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = parse_args(argv)
-    t0 = time.monotonic()
+def build_segmented_search_index(
+    corpus_dir: str | Path,
+    checkpoint_path: str | Path,
+    output_dir: str | Path,
+    *,
+    splits: Sequence[str] = ("train", "val"),
+    levels: Sequence[int] = (12,),
+    coord_layer: str = "final",
+    split_penalty: float = 0.70,
+    short_penalty: float = 0.35,
+    min_events: int = 1,
+    center_crops: int = 512,
+    calibrator_cache: str | Path | None = None,
+    log_every: int = 50,
+    passage_mode: str = "segmented",
+    stride_bars: int = 2,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Build and persist a schema-v2 DP search index from a checkpoint."""
+    if passage_mode not in PASSAGE_MODES:
+        raise ValueError(f"passage_mode must be one of {PASSAGE_MODES}")
+    if any(sp not in ("train", "val") for sp in splits):
+        raise ValueError(f"splits may only contain 'train'/'val' (test sealed), got {splits!r}")
+    if stride_bars < 1 or center_crops < 1 or log_every < 1:
+        raise ValueError("stride_bars, center_crops, and log_every must be positive")
+    if min_events < 0:
+        raise ValueError("min_events must be non-negative")
 
-    # Keep test strictly sealed.
-    corpus = Corpus.open(args.corpus, allow_test=False)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model, config = load_dp_model(args.dp_checkpoint, None, seed=42, device=device)
+    t0 = time.monotonic()
+    corpus = Corpus.open(Path(corpus_dir), allow_test=False)
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    ckpt_path = Path(checkpoint_path)
+    model, config = load_dp_model(ckpt_path, None, seed=42, device=device)
     if config.get("fingerprint") != corpus.fingerprint:
         raise ValueError("checkpoint corpus fingerprint does not match --corpus")
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    prov = hashlib.sha256(
-        f"{args.dp_checkpoint.resolve()}:{corpus.fingerprint}:{args.coord_layer}:{args.center_crops}".encode("utf-8")
-    ).hexdigest()[:12]
-    cal_path = args.calibrator_cache or (args.out_dir / f"calibrator_{args.coord_layer}_{prov}.npz")
-    if cal_path.is_file():
-        calibrator = DPReadoutCalibrator.load(cal_path)
-        if calibrator.coord_layer != args.coord_layer:
-            raise ValueError("cached calibrator coord_layer mismatch")
-    else:
-        calibrator = fit_dp_readout_from_corpus(
-            model, corpus, coord_layer=args.coord_layer, n_crops=args.center_crops
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_sha = sha256_file(ckpt_path)
+    cal_key = dp_calibrator_key(
+        checkpoint_sha256=checkpoint_sha,
+        corpus_fingerprint=corpus.fingerprint,
+        coord_layer=coord_layer,
+        center_crops=int(center_crops),
+        seed=CALIBRATOR_SEED,
+    )
+    cal_path = (
+        Path(calibrator_cache)
+        if calibrator_cache is not None
+        else default_calibrator_path(
+            out_dir, coord_layer=coord_layer, calibrator_key=cal_key
         )
-        calibrator.save(cal_path)
+    )
+    calibrator = load_or_fit_dp_calibrator(
+        model,
+        corpus,
+        checkpoint_path=ckpt_path,
+        cache_path=cal_path,
+        coord_layer=coord_layer,
+        center_crops=int(center_crops),
+        seed=CALIBRATOR_SEED,
+        device=device,
+    )
+    if calibrator.coord_layer != coord_layer:
+        raise ValueError("cached calibrator coord_layer mismatch")
+    calibrator_sha = sha256_file(cal_path)
 
     cfg = SegmentationConfig(
-        coord_layer=args.coord_layer,
-        split_penalty=args.split_penalty,
-        short_segment_penalty=args.short_penalty,
+        coord_layer=coord_layer,
+        split_penalty=split_penalty,
+        short_segment_penalty=short_penalty,
     )
 
     jobs: list[tuple[str, int, dict]] = []
-    for sp in args.splits:
+    for sp in splits:
         table = corpus.table(sp)
-        keep = (table.source == "iidx_dp") & table.level.isin(args.levels)
+        keep = (table.source == "iidx_dp") & table.level.isin(list(levels))
         mask = keep.to_numpy(dtype=bool, na_value=False)
         indices = corpus.chart_indices(sp)[mask]
         rows = table[mask].reset_index(drop=True)
@@ -224,38 +391,52 @@ def main(argv: list[str] | None = None) -> None:
             model=model,
             calibrator=calibrator,
             cfg=cfg,
-            min_events=args.min_events,
+            min_events=min_events,
+            passage_mode=passage_mode,
+            stride_bars=stride_bars,
         )
         all_segments.append(segs)
         if recs:
-            for r in recs:
-                r["id"] = len(all_records)
-                all_records.append(r)
+            for rec in recs:
+                rec["id"] = len(all_records)
+                all_records.append(rec)
             for k in INDEX_AXES:
                 axis_chunks[k].append(axes[k])
-        if i % args.log_every == 0 or i == len(jobs):
+        if i % log_every == 0 or i == len(jobs):
             elapsed = time.monotonic() - t0
             print(
-                f"[{i}/{len(jobs)}] charts segmented, {len(all_records)} passages indexed ({elapsed:.1f}s)",
+                f"[{i}/{len(jobs)}] charts indexed, {len(all_records)} passages ({elapsed:.1f}s)",
                 flush=True,
             )
 
     if not all_records:
         raise RuntimeError("No eligible segments indexed")
 
-    stacked = {k: np.concatenate(axis_chunks[k], axis=0).astype(np.float32) for k in INDEX_AXES}
-    npz_path = args.out_dir / "index.npz"
+    stacked = {
+        k: np.concatenate(axis_chunks[k], axis=0).astype(np.float32)
+        for k in INDEX_AXES
+    }
+    npz_path = out_dir / "index.npz"
     np.savez(npz_path, **stacked)
+    index_sha = sha256_file(npz_path)
 
     stats = summarize_segmentation_stats(all_segments)
     meta = {
+        "index_schema_version": INDEX_SCHEMA_VERSION,
         "corpus_fingerprint": corpus.fingerprint,
-        "splits": list(args.splits),
-        "levels": list(args.levels),
+        "splits": list(splits),
+        "levels": [int(level) for level in levels],
         "test_sealed": True,
-        "checkpoint": str(args.dp_checkpoint),
-        "coord_layer": args.coord_layer,
+        "checkpoint": str(ckpt_path),
+        "checkpoint_sha256": checkpoint_sha,
+        "coord_layer": coord_layer,
         "calibrator_path": str(cal_path),
+        "calibrator_sha256": calibrator_sha,
+        "calibrator_key": cal_key,
+        "index_sha256": index_sha,
+        "passage_mode": passage_mode,
+        "stride_bars": int(stride_bars),
+        "boundary_policy_version": BOUNDARY_POLICY_VERSION,
         "segmentation_config": asdict(cfg),
         "n_charts": len(jobs),
         "n_passages": len(all_records),
@@ -263,19 +444,41 @@ def main(argv: list[str] | None = None) -> None:
         "stats": stats,
         "records": all_records,
     }
-    meta_path = args.out_dir / "meta.json"
+    meta_path = out_dir / "meta.json"
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    summary = {
-        "out_dir": str(args.out_dir),
+    return {
+        "out_dir": str(out_dir),
         "index_npz": str(npz_path),
         "meta_json": str(meta_path),
+        "passage_mode": passage_mode,
+        "stride_bars": int(stride_bars),
         "n_charts": len(jobs),
         "n_passages": len(all_records),
         "axis_shapes": meta["axis_shapes"],
         "stats": stats,
         "elapsed_sec": round(time.monotonic() - t0, 1),
     }
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    summary = build_segmented_search_index(
+        args.corpus,
+        args.dp_checkpoint,
+        args.out_dir,
+        splits=tuple(args.splits),
+        levels=tuple(args.levels),
+        coord_layer=args.coord_layer,
+        split_penalty=args.split_penalty,
+        short_penalty=args.short_penalty,
+        min_events=args.min_events,
+        center_crops=args.center_crops,
+        calibrator_cache=args.calibrator_cache,
+        log_every=args.log_every,
+        passage_mode=args.passage_mode,
+        stride_bars=args.stride_bars,
+    )
     print(json.dumps(summary, indent=2))
 
 
