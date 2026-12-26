@@ -269,6 +269,8 @@ def decode_bms_events_json(
         if total_beats > 0.0
         else 0.0
     )
+    if len(times_ms):
+        total_ms = max(total_ms, float(times_ms[-1]))
     return lanes, times_ms, beats, bpm_beats, bpm_values, total_ms
 
 

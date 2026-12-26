@@ -87,6 +87,41 @@ class TestBuildCorpusHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_bms_events_json(bad_doc)
 
+    def test_decode_bms_events_json_total_ms_covers_last_event(self) -> None:
+        def _doc(metadata: dict, notes: list[dict]) -> dict:
+            return {
+                "metadata": metadata,
+                "notes": notes,
+                "bpm_changes": [{"beat_fraction": "0/1", "bpm": 120.0}],
+                "stops": [],
+                "mines": [],
+            }
+
+        notes = [
+            {"beat_fraction": "0/1", "time_ms": 0.0, "lane": 1, "note_type": "tap"},
+            {"beat_fraction": "1/1", "time_ms": 500.0, "lane": 8, "note_type": "tap"},
+        ]
+        for metadata in (
+            {"bpm": "120", "has_random": False},
+            {"bpm": "120", "total_beats": 0.0, "has_random": False},
+        ):
+            _, times_ms, _, _, _, total_ms = decode_bms_events_json(
+                _doc(metadata, notes)
+            )
+            self.assertGreaterEqual(total_ms, float(times_ms[-1]))
+            self.assertAlmostEqual(total_ms, 500.0)
+
+        # Event times beyond the integrated total_beats still bound total_ms.
+        long_notes = [
+            {"beat_fraction": "0/1", "time_ms": 0.0, "lane": 1, "note_type": "tap"},
+            {"beat_fraction": "2/1", "time_ms": 1000.0, "lane": 8, "note_type": "tap"},
+        ]
+        _, times_ms, _, _, _, total_ms = decode_bms_events_json(
+            _doc({"bpm": "120", "total_beats": 1.0, "has_random": False}, long_notes)
+        )
+        self.assertGreaterEqual(total_ms, float(times_ms[-1]))
+        self.assertAlmostEqual(total_ms, 1000.0)
+
     def test_song_grouping_inherits_most_held_out_v14_split(self) -> None:
         rows = [
             {"chart_id": "iidx:a_dp12", "title": "Song A", "_song_id": "s1", "_v14_key": "a_dp12", "_bms_song_url": ""},
