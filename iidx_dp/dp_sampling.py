@@ -89,9 +89,8 @@ class DPSampler:
                 continue
             if require_holds:
                 masked_rows = target.score_lanes.any(axis=1)
-                target_has_masked_hold = bool(
-                    (masked_rows & ~target.score_lanes.all(axis=1)).any()
-                )
+                hold_rows = target.inputs.holds.any(axis=(1, 2))
+                target_has_masked_hold = bool((masked_rows & hold_rows).any())
                 opp_hold_target = (
                     example.inputs.opp_hold_1p
                     if target_side == 0

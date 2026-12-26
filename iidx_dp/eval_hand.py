@@ -105,7 +105,7 @@ def timing_metrics(spans: list[tuple[np.ndarray, np.ndarray, float]]) -> dict:
 
 def _collect_predictions(
     model: HandModel, rows: list[HandExample], batch_size: int, device: torch.device,
-) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray, float]]]:
+) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], list[tuple[np.ndarray, np.ndarray, float]]]:
     placement = []
     spans = []
     for start in range(0, len(rows), batch_size):
@@ -117,7 +117,8 @@ def _collect_predictions(
             mask = ex.score_lanes.any(axis=1)
             if mask.any():
                 placement.append((
-                    taps[i, :len(mask)][mask], ex.tap_labels[mask], ex.score_lanes[mask]
+                    taps[i, :len(mask)][mask], ex.tap_labels[mask], ex.score_lanes[mask],
+                    ex.inputs.holds.any(axis=(1, 2))[mask],
                 ))
             for span in ex.spans:
                 if gaps is None:
@@ -127,8 +128,10 @@ def _collect_predictions(
     return placement, spans
 
 
-def _hold_breakdown(scores: np.ndarray, labels: np.ndarray, eligible: np.ndarray) -> dict:
-    held = ~eligible.all(axis=1)
+def _hold_breakdown(
+    scores: np.ndarray, labels: np.ndarray, eligible: np.ndarray, held: np.ndarray,
+) -> dict:
+    held = np.asarray(held, dtype=bool)
     has_tap = labels.sum(axis=1) > 0
     subsets = (
         ("with_hold", held),
@@ -165,12 +168,12 @@ def evaluate(
 
     report = {}
     if placement:
-        scores, labels, eligible = map(np.concatenate, zip(*placement))
+        scores, labels, eligible, held = map(np.concatenate, zip(*placement))
         report["placement"] = placement_metrics(scores, labels, eligible)
-        report.update(_hold_breakdown(scores, labels, eligible))
+        report.update(_hold_breakdown(scores, labels, eligible, held))
     if hold_placement:
-        h_scores, h_labels, h_eligible = map(np.concatenate, zip(*hold_placement))
-        h_report = _hold_breakdown(h_scores, h_labels, h_eligible)
+        h_scores, h_labels, h_eligible, h_held = map(np.concatenate, zip(*hold_placement))
+        h_report = _hold_breakdown(h_scores, h_labels, h_eligible, h_held)
         report["hold_val"] = {k: h_report[k] for k in ("with_hold", "with_hold_empty", "with_hold_tap")}
     if spans:
         report["timing"] = timing_metrics(spans)

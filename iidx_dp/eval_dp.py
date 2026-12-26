@@ -112,7 +112,7 @@ def _opp_hold_rows(rows: list[DPExample]) -> np.ndarray:
     return np.concatenate(flags) if flags else np.zeros(0, dtype=bool)
 
 
-def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> tuple[dict, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
+def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> tuple[dict, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None]:
     device = next(model.parameters()).device
     placement, spans = [], []
     for start in range(0, len(rows), batch_size):
@@ -127,6 +127,7 @@ def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> tu
                 placement.append((
                     taps[ex.target_side][i, :len(mask)][mask],
                     target.tap_labels[mask], target.score_lanes[mask],
+                    target.inputs.holds.any(axis=(1, 2))[mask],
                 ))
             for span in target.spans:
                 scores = gaps[ex.target_side][i, span.left:span.left + len(span.shares)]
@@ -136,7 +137,7 @@ def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> tu
     arrays = None
     if placement:
         arrays = tuple(map(np.concatenate, zip(*placement)))
-        report["placement"] = placement_metrics(*arrays)
+        report["placement"] = placement_metrics(*arrays[:3])
         report.update(_hold_breakdown(*arrays))
     if spans:
         report["timing"] = timing_metrics(spans)
@@ -149,10 +150,10 @@ def _metrics(model: DPFusionModel, rows: list[DPExample], batch_size: int) -> tu
 
 def _hold_val_summary(
     holds_report: dict,
-    arrays: tuple[np.ndarray, np.ndarray, np.ndarray],
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     opp_mask: np.ndarray,
 ) -> dict:
-    scores, labels, eligible = arrays
+    scores, labels, eligible, _held = arrays
     return {
         "placement": holds_report["placement"],
         "with_hold": holds_report["with_hold"],
@@ -216,7 +217,7 @@ def evaluate_frozen_h3_baseline(
             hand_encoder.train(training)
         if hold_pred:
             arrays = tuple(map(np.concatenate, zip(*hold_pred)))
-            holds = {"placement": placement_metrics(*arrays), **_hold_breakdown(*arrays)}
+            holds = {"placement": placement_metrics(*arrays[:3]), **_hold_breakdown(*arrays)}
             report["hold_val"] = _hold_val_summary(holds, arrays, _opp_hold_rows(hold_rows))
     if async_rows:
         subset = evaluate(hand_encoder, [_target(ex) for ex in async_rows], batch_size)

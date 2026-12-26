@@ -172,8 +172,9 @@ class TestDPSampling(unittest.TestCase):
                 target = example.target_hand
                 self.assertIsNotNone(target)
                 masked_rows = target.score_lanes.any(axis=1)
+                hold_rows = target.inputs.holds.any(axis=(1, 2))
                 target_has_masked_hold = bool(
-                    (masked_rows & ~target.score_lanes.all(axis=1)).any()
+                    (masked_rows & hold_rows).any()
                 )
                 side = example.target_side
                 opp_hold = (
@@ -192,6 +193,21 @@ class TestDPSampling(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No usable"):
             no_hold_sampler.draw("placement", require_holds=True)
         self.assertEqual(no_hold_sampler.counts["unusable"], MAX_ATTEMPTS)
+
+    def test_release_tap_crop_is_not_retried_as_conflict(self):
+        n = 40
+        times = np.arange(n, dtype=np.float64) * 400.0
+        lanes = _dense_lanes(n)
+        lanes[0, 3] = HOLD_START
+        lanes[1:-1, 3] = HOLD_ACTIVE
+        lanes[-1, 3] = HOLD_END | TAP
+        corpus = self._corpus([
+            _chart("release_tap", times, lanes, has_holds=True)
+        ])
+        sampler = DPSampler(corpus, "train", seed=13)
+        for _ in range(5):
+            sampler.draw("placement")
+        self.assertEqual(sampler.counts["conflict"], 0)
 
     def test_require_async_filters_and_accepts_async_charts(self):
         async_corpus = self._corpus([_async_chart("async")])

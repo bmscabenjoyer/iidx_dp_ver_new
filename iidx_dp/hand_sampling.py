@@ -76,7 +76,8 @@ class HandSampler:
                 continue
             if require_holds:
                 masked_rows = example.score_lanes.any(axis=1)
-                has_masked_hold = bool((masked_rows & ~example.score_lanes.all(axis=1)).any())
+                hold_rows = example.inputs.holds.any(axis=(1, 2))
+                has_masked_hold = bool((masked_rows & hold_rows).any())
                 if not has_masked_hold:
                     self.counts["unusable"] += 1
                     continue
