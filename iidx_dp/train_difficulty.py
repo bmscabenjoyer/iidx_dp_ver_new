@@ -60,7 +60,10 @@ CV_PROTOCOLS: tuple[CVProtocol, ...] = ("fixed", "inner", "outer_early_stop")
 
 
 def make_song_group_folds(
-    charts: list[ChartDifficultyCache], n_folds: int = 5
+    charts: list[ChartDifficultyCache],
+    n_folds: int = 5,
+    *,
+    fold_seed: int | None = None,
 ) -> list[tuple[list[int], list[int]]]:
     """Deterministic balanced `GroupKFold` over `song_group_id` with zero overlap."""
     if n_folds < 2 or n_folds > len(charts):
@@ -73,7 +76,13 @@ def make_song_group_folds(
         raise ValueError(
             f"n_folds={n_folds} exceeds distinct song_group_id count ({len(groups)})"
         )
-    ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    if fold_seed is None:
+        ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    else:
+        sorted_keys = sorted(groups.keys())
+        perm = np.random.default_rng(int(fold_seed)).permutation(len(sorted_keys))
+        rank = {k: int(r) for k, r in zip(sorted_keys, perm.tolist())}
+        ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), rank[kv[0]]))
     fold_bins: list[list[int]] = [[] for _ in range(n_folds)]
     for _, idxs in ordered:
         best_f = min(range(n_folds), key=lambda f: (len(fold_bins[f]), f))
@@ -954,6 +963,7 @@ def _write_details_json(
     n_folds: int,
     cache_meta: dict | None,
     cv_protocol: CVProtocol,
+    fold_seed: int | None = None,
 ) -> None:
     prov = _provenance_from_cache_meta(cache_meta)
     payload = {
@@ -970,6 +980,7 @@ def _write_details_json(
         "selection_biased": cv_protocol == "outer_early_stop",
         "seeds": [int(s) for s in seeds],
         "folds": int(n_folds),
+        "fold_seed": None if fold_seed is None else int(fold_seed),
         "n_charts": len(chart_entries),
         "charts": chart_entries,
     }
@@ -1070,6 +1081,7 @@ def run_cv_experiment(
     *,
     val_charts: list[ChartDifficultyCache] | None = None,
     n_folds: int = 5,
+    fold_seed: int | None = None,
     seeds: tuple[int, ...] = (42, 43, 44),
     epochs: int = 100,
     batch_size: int = 32,
@@ -1101,7 +1113,7 @@ def run_cv_experiment(
         save_dir = Path(save_dir)
 
     if variant == "B0":
-        folds = make_song_group_folds(train_charts, n_folds=n_folds)
+        folds = make_song_group_folds(train_charts, n_folds=n_folds, fold_seed=fold_seed)
         oof_preds = {g: np.zeros(len(train_charts), dtype=np.float64) for g in GAUGE_NAMES}
         chart_fold: dict[int, int] = {}
         for f_idx, (tr_idx, va_idx) in enumerate(folds):
@@ -1176,6 +1188,7 @@ def run_cv_experiment(
                     n_folds=n_folds,
                     cache_meta=cache_meta,
                     cv_protocol=cv_protocol,
+                    fold_seed=fold_seed,
                 )
             if val_charts and val_preds is not None:
                 entries = []
@@ -1203,6 +1216,7 @@ def run_cv_experiment(
                     n_folds=n_folds,
                     cache_meta=cache_meta,
                     cv_protocol=cv_protocol,
+                    fold_seed=fold_seed,
                 )
         return result
 
@@ -1211,7 +1225,7 @@ def run_cv_experiment(
     if val_charts:
         validate_variant_inputs(spec, val_charts)
 
-    folds = make_song_group_folds(train_charts, n_folds=n_folds)
+    folds = make_song_group_folds(train_charts, n_folds=n_folds, fold_seed=fold_seed)
     chart_fold: dict[int, int] = {}
     for f_idx, (_, va_idx) in enumerate(folds):
         for i in va_idx:
@@ -1241,6 +1255,7 @@ def run_cv_experiment(
         "inner_folds": inner_folds,
         "seeds": list(seeds),
         "n_folds": n_folds,
+        "fold_seed": None if fold_seed is None else int(fold_seed),
         "epochs": epochs,
         "batch_size": batch_size,
         "patience": patience,
@@ -1408,6 +1423,7 @@ def run_cv_experiment(
                 n_folds=n_folds,
                 cache_meta=cache_meta,
                 cv_protocol=cv_protocol,
+                fold_seed=fold_seed,
             )
         if val_charts and val_details_by_chart is not None:
             entries = []
@@ -1432,6 +1448,7 @@ def run_cv_experiment(
                 n_folds=n_folds,
                 cache_meta=cache_meta,
                 cv_protocol=cv_protocol,
+                fold_seed=fold_seed,
             )
 
     return res
@@ -1463,6 +1480,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--variants", nargs="+", default=list(ALL_VARIANTS), choices=list(ALL_VARIANTS))
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--fold-seed", type=int, default=None, help="Optional RNG seed for outer song-group fold permutation.")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--patience", type=int, default=20)
@@ -1513,6 +1531,7 @@ def main(argv: list[str] | None = None) -> None:
             train_charts,
             val_charts=val_charts,
             n_folds=args.folds,
+            fold_seed=args.fold_seed,
             seeds=tuple(args.seeds),
             epochs=args.epochs,
             batch_size=args.batch_size,
@@ -1545,6 +1564,7 @@ def main(argv: list[str] | None = None) -> None:
         "variants": list(args.variants),
         "seeds": list(args.seeds),
         "folds": args.folds,
+        "fold_seed": args.fold_seed,
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "patience": args.patience,

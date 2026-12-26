@@ -801,6 +801,43 @@ class TestTrainDifficulty(unittest.TestCase):
             self.assertEqual(len(variant_res["optimizer_steps"]), 2)
             self.assertTrue(all(s > 0 for s in variant_res["optimizer_steps"]))
 
+    def test_fold_seed_is_deterministic_disjoint_and_recorded(self) -> None:
+        charts = [
+            _dummy_cache_chart(i, f"g{i // 2}")
+            for i in range(12)
+        ]
+        f_default = td.make_song_group_folds(charts, n_folds=3)
+        f_s1 = td.make_song_group_folds(charts, n_folds=3, fold_seed=20261227)
+        f_s1_again = td.make_song_group_folds(charts, n_folds=3, fold_seed=20261227)
+        self.assertEqual(f_s1, f_s1_again)
+        self.assertNotEqual(f_default, f_s1)
+        for tr_idx, va_idx in f_s1:
+            g_tr = {charts[i].song_group_id for i in tr_idx}
+            g_va = {charts[i].song_group_id for i in va_idx}
+            self.assertFalse(g_tr & g_va)
+
+        with tempfile.TemporaryDirectory() as td_path:
+            root = Path(td_path)
+            res = td.run_cv_experiment(
+                "A2",
+                charts[:10],
+                n_folds=2,
+                fold_seed=20261227,
+                seeds=(42,),
+                epochs=2,
+                batch_size=4,
+                patience=2,
+                bisect_steps=12,
+                cv_protocol="inner",
+                inner_folds=2,
+                save_dir=root,
+                export_oof=True,
+            )
+            self.assertEqual(res["variant"], "A2")
+            self.assertTrue(np.isfinite(res["cv_mean"]["ereter_mean_mae"]))
+            oof = json.loads((root / "A2_train_oof_details.json").read_text(encoding="utf-8"))
+            self.assertEqual(oof["fold_seed"], 20261227)
+
     def test_json_serialization_replaces_nonfinite_metrics(self) -> None:
         raw = {
             "nan": float("nan"),
