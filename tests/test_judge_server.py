@@ -238,6 +238,28 @@ class TestJudgeServer(unittest.TestCase):
             finally:
                 self._stop_server(server, thread)
 
+    def test_judge_ui_serializes_vote_saves_per_item(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkt_dir = Path(tmp)
+            self._build_packet(pkt_dir, n_pairs=2)
+            server, thread, base_url = self._start_server(pkt_dir)
+            try:
+                with urllib.request.urlopen(f"{base_url}/") as resp:
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode("utf-8")
+                for token in (
+                    "itemRevisions",
+                    "itemInFlight",
+                    "itemQueued",
+                    "drainSaveQueue",
+                    "while (itemQueued[id])",
+                    "rev === itemRevisions[id]",
+                    "state.savedVotes[id]",
+                ):
+                    self.assertIn(token, html)
+            finally:
+                self._stop_server(server, thread)
+
     def test_ties_and_neither_do_not_enter_sign_test(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkt_dir = Path(tmp)

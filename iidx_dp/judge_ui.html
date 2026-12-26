@@ -505,6 +505,9 @@
       queryMirrored: false,
       noteTimer: null,
     };
+    const itemRevisions = {};
+    const itemInFlight = {};
+    const itemQueued = {};
 
     const $ = (id) => document.getElementById(id);
 
@@ -549,70 +552,97 @@
       $("error-banner").classList.remove("show");
     }
 
-    async function persistVote(voteObj) {
+    function buildVotePayload(voteObj, packet) {
+      return {
+        schema_version: 2,
+        packet_id: packet.packet_id,
+        packet_fingerprint: packet.packet_fingerprint,
+        public_item_id: voteObj.public_item_id,
+        choice: voteObj.choice,
+        tags: Array.isArray(voteObj.tags) ? voteObj.tags : [],
+        note: voteObj.note || "",
+        mirrored_left: Boolean(voteObj.mirrored_left),
+        mirrored_right: Boolean(voteObj.mirrored_right),
+      };
+    }
+
+    function persistVote(voteObj) {
       const id = voteObj.public_item_id;
-      const previousSaved = state.savedVotes[id]
-        ? JSON.parse(JSON.stringify(state.savedVotes[id]))
-        : null;
       const isEmpty = !voteObj.choice && voteObj.tags.length === 0 && !voteObj.note.trim();
       if (isEmpty) {
         delete state.votes[id];
       } else {
         state.votes[id] = { ...voteObj };
       }
+      const packet = state.packet || {};
+      const payload = buildVotePayload(voteObj, packet);
+      itemRevisions[id] = itemRevisions[id] || 0;
+      const rev = ++itemRevisions[id];
+      itemQueued[id] = { rev, payload };
       setSaveStatus("Saving...", "warn");
       renderProgress();
       renderRail();
       renderControls();
+      drainSaveQueue(id);
+    }
+
+    async function drainSaveQueue(id) {
+      if (itemInFlight[id]) return;
+      itemInFlight[id] = true;
       try {
-        const packet = state.packet || {};
-        const outgoing = {
-          schema_version: 2,
-          packet_id: packet.packet_id,
-          packet_fingerprint: packet.packet_fingerprint,
-          public_item_id: voteObj.public_item_id,
-          choice: voteObj.choice,
-          tags: Array.isArray(voteObj.tags) ? voteObj.tags : [],
-          note: voteObj.note || "",
-          mirrored_left: Boolean(voteObj.mirrored_left),
-          mirrored_right: Boolean(voteObj.mirrored_right),
-        };
-        const res = await fetch("/api/vote", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(outgoing),
-        });
-        let data = {};
-        try {
-          data = await res.json();
-        } catch (_) {
-          data = {};
+        while (itemQueued[id]) {
+          const { rev, payload } = itemQueued[id];
+          delete itemQueued[id];
+          try {
+            const res = await fetch("/api/vote", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            let data = {};
+            try {
+              data = await res.json();
+            } catch (_) {
+              data = {};
+            }
+            if (!res.ok) {
+              throw new Error(data.error || `Save failed (HTTP ${res.status})`);
+            }
+            if (rev === itemRevisions[id]) {
+              if (data.vote) {
+                state.votes[id] = data.vote;
+                state.savedVotes[id] = JSON.parse(JSON.stringify(data.vote));
+              } else {
+                delete state.votes[id];
+                delete state.savedVotes[id];
+              }
+              hideErrorBanner();
+              const now = new Date().toLocaleTimeString([], { hour12: false });
+              if (!itemQueued[id]) {
+                setSaveStatus("Saved " + now, "ok");
+              }
+            }
+          } catch (err) {
+            if (rev === itemRevisions[id]) {
+              if (state.savedVotes[id]) {
+                state.votes[id] = JSON.parse(JSON.stringify(state.savedVotes[id]));
+              } else {
+                delete state.votes[id];
+              }
+              renderProgress();
+              renderRail();
+              renderStage();
+              renderControls();
+            }
+            showErrorBanner("Save error: " + err.message);
+            setSaveStatus("Save error: " + err.message, "err");
+          }
         }
-        if (!res.ok) {
-          throw new Error(data.error || `Save failed (HTTP ${res.status})`);
+      } finally {
+        itemInFlight[id] = false;
+        if (itemQueued[id]) {
+          drainSaveQueue(id);
         }
-        if (data.vote) {
-          state.votes[id] = data.vote;
-          state.savedVotes[id] = JSON.parse(JSON.stringify(data.vote));
-        } else {
-          delete state.votes[id];
-          delete state.savedVotes[id];
-        }
-        hideErrorBanner();
-        const now = new Date().toLocaleTimeString([], { hour12: false });
-        setSaveStatus("Saved " + now, "ok");
-      } catch (err) {
-        if (previousSaved) {
-          state.votes[id] = previousSaved;
-        } else {
-          delete state.votes[id];
-        }
-        renderProgress();
-        renderRail();
-        renderStage();
-        renderControls();
-        showErrorBanner("Save error: " + err.message);
-        setSaveStatus("Save error: " + err.message, "err");
       }
     }
 
