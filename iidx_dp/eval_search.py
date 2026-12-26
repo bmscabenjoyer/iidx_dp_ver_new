@@ -462,7 +462,7 @@ def _load_grid_encoder(
     grid_checkpoint: Path, corpus_fingerprint: str, device: str
 ) -> DPChartEncoder:
     path = Path(grid_checkpoint)
-    state = torch_load_checkpoint(path)
+    state = torch_load_checkpoint(path, device=device)
     fingerprint = state.get("corpus_fingerprint")
     config_obj = state.get("config")
     if fingerprint is None and isinstance(config_obj, dict):
@@ -488,14 +488,11 @@ def _load_grid_encoder(
     return model.eval()
 
 
-def torch_load_checkpoint(path: Path) -> dict:
-    """Load a PyTorch checkpoint, preferring the safe ``weights_only`` path."""
+def torch_load_checkpoint(path: Path, device: str = "cpu") -> dict:
+    """Load a PyTorch checkpoint strictly with ``weights_only=True``."""
     import torch
 
-    try:
-        return torch.load(path, map_location="cpu", weights_only=True)
-    except Exception:
-        return torch.load(path, map_location="cpu", weights_only=False)
+    return torch.load(path, map_location=device, weights_only=True)
 
 
 def _fit_grid_calibrators(
@@ -584,6 +581,98 @@ def _make_grid_scorer(
         return (weighted / total_w).astype(np.float32)
 
     return score_fn
+
+
+class GridPassageScorer:
+    """SearchIndex-compatible scorer backed by grid encoder axes over fixed passages."""
+
+    def __init__(
+        self,
+        index: SearchIndex,
+        axes: dict[str, np.ndarray],
+        *,
+        weights: Mapping[str, float] = GRID_AXIS_WEIGHTS,
+    ) -> None:
+        self.index = index
+        self.records = index.records
+        self.meta = dict(getattr(index, "meta", {}))
+        self.name = "grid_fixed"
+        self.root = getattr(index, "root", "")
+        for attr in (
+            "splits",
+            "song_groups",
+            "log_bpm",
+            "n_events",
+            "has_hold",
+            "chart_idx_arr",
+            "charts",
+            "by_chart",
+        ):
+            if hasattr(index, attr):
+                setattr(self, attr, getattr(index, attr))
+        self.axes = {
+            str(axis): np.asarray(mat, dtype=np.float32) for axis, mat in axes.items()
+        }
+        self.weights = {str(axis): float(weight) for axis, weight in weights.items()}
+        self._score_fn = _make_grid_scorer(self.axes, self.weights)
+
+    def score_query(
+        self,
+        query_id: int,
+        *,
+        axis_mode: str = "split",
+        weights: Mapping[str, float] | None = None,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Return grid weighted scores and per-axis cosines for one passage query."""
+        if axis_mode not in ("split", "grid"):
+            raise ValueError(f"axis_mode must be 'split' or 'grid', got {axis_mode!r}")
+        if not (0 <= int(query_id) < len(self.records)):
+            raise IndexError(f"query_id {query_id} out of range")
+        qid = int(query_id)
+        if weights is None:
+            scorer = self._score_fn
+        else:
+            scorer = _make_grid_scorer(self.axes, weights)
+        scores = np.asarray(scorer(qid), dtype=np.float32)
+        n = len(self.records)
+        per_axis: dict[str, np.ndarray] = {}
+        for axis, mat in self.axes.items():
+            q_vec = mat[qid]
+            q_norm = float(np.linalg.norm(q_vec))
+            if q_norm <= 1e-6:
+                per_axis[axis] = np.zeros(n, dtype=np.float32)
+            else:
+                per_axis[axis] = (mat @ q_vec).astype(np.float32)
+        return scores, per_axis
+
+
+def build_grid_passage_scorer(
+    index: SearchIndex,
+    *,
+    corpus: Corpus,
+    grid_checkpoint: Path,
+    device: str = "cpu",
+    weights: Mapping[str, float] | None = None,
+) -> GridPassageScorer:
+    """Encode an index's fixed passages with a grid checkpoint into a scorer object."""
+    corpus_fingerprint = str(getattr(corpus, "fingerprint", ""))
+    index_fingerprint = getattr(index, "meta", {}).get("corpus_fingerprint")
+    if not corpus_fingerprint or index_fingerprint != corpus_fingerprint:
+        raise ValueError("Grid scorer SearchIndex corpus_fingerprint mismatch")
+    model = _load_grid_encoder(Path(grid_checkpoint), corpus_fingerprint, device)
+    scaler_1h, scaler_2h, calibrator = _fit_grid_calibrators(model, corpus, device)
+    axes = _encode_grid_axes(
+        index,
+        corpus,
+        model,
+        scaler_1h,
+        scaler_2h,
+        calibrator,
+        device=device,
+    )
+    return GridPassageScorer(
+        index, axes, weights=GRID_AXIS_WEIGHTS if weights is None else weights
+    )
 
 
 def _evaluate_grid_axes(

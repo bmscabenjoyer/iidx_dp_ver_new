@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ from iidx_dp.eval_search import (
     evaluate_search_index,
     is_high_async_record,
     pair_fixed_and_segmented_queries,
+    torch_load_checkpoint,
 )
 from iidx_dp.hand_model import HandModel
 from iidx_dp.model import DPChartEncoder, ModelConfig, model_config_to_dict
@@ -253,6 +255,29 @@ class TestEvalSearch(unittest.TestCase):
         self.assertFalse(is_high_async_record({"n1": 8, "n2": 7, "async_fraction": 0.9}))
         self.assertFalse(is_high_async_record({"n1": 8, "n2": 8, "async_fraction": 0.3499}))
         self.assertTrue(is_high_async_record({"n1": 8, "n2": 8, "async_fraction": 0.35}))
+
+    def test_unsafe_checkpoint_fails_closed_under_weights_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "unsafe_executed"
+
+            class _UnsafePayload:
+                def __reduce__(self):
+                    return (os.mkdir, (str(marker),))
+
+            ckpt = root / "unsafe.pt"
+            torch.save(
+                {
+                    "corpus_fingerprint": "fp",
+                    "model_config": {},
+                    "model_state": {},
+                    "payload": _UnsafePayload(),
+                },
+                ckpt,
+            )
+            with self.assertRaises(Exception):
+                torch_load_checkpoint(ckpt, device="cpu")
+            self.assertFalse(marker.exists())
 
     def test_anchor_matching_is_deterministic(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
