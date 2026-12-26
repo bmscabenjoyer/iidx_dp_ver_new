@@ -410,7 +410,10 @@ def train_one_fold(
     opt = _make_optimizer(model, scorer_lr=scorer_lr, sim_lr=sim_lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=scorer_lr * 0.05)
 
-    # Pre-collate validation batch once per fold for fast evaluation.
+    # Pre-collate full training and validation folds once to avoid per-epoch NumPy copies.
+    tr_batch_all, tr_targets_all, tr_masks_all = scaler.collate(
+        tr_charts, device=device, collapse_to_segments=collapse
+    )
     va_batch, va_targets, va_masks = scaler.collate(
         va_charts, device=device, collapse_to_segments=collapse
     )
@@ -425,10 +428,10 @@ def train_one_fold(
         model.train()
         perm = rng.permutation(n_tr)
         for s in range(0, n_tr, batch_size):
-            sub = [tr_charts[int(idx)] for idx in perm[s : s + batch_size]]
-            batch, targets, masks = scaler.collate(
-                sub, device=device, collapse_to_segments=collapse
-            )
+            idx_t = torch.as_tensor(perm[s : s + batch_size], dtype=torch.long, device=device)
+            batch = tr_batch_all.select_rows(idx_t)
+            targets = {g: tr_targets_all[g].index_select(0, idx_t) for g in GAUGE_NAMES}
+            masks = {g: tr_masks_all[g].index_select(0, idx_t) for g in GAUGE_NAMES}
             if not any(bool(m.any()) for m in masks.values()):
                 continue
             opt.zero_grad(set_to_none=True)
@@ -556,7 +559,14 @@ def run_cv_experiment(
                 trained_bundles.append((seed, f_idx, model, scaler, collapse))
 
         oof_seed_preds.append(oof)
-        per_seed_metrics.append(compute_metrics(train_charts, oof))
+        seed_m = compute_metrics(train_charts, oof)
+        per_seed_metrics.append(seed_m)
+        print(
+            f"  [{variant} seed={seed}] EC {seed_m['ec_mae']:.3f} | HC {seed_m['hc_mae']:.3f} | "
+            f"EXH {seed_m['exh_mae']:.3f} | Zasa {seed_m['zasa_mae']:.4f} | "
+            f"HC-EC {seed_m['gap_hc_ec_mae']:.3f}",
+            flush=True,
+        )
         if val_charts and val_acc is not None:
             val_seed_preds.append(val_acc)
             val_seed_metrics.append(compute_metrics(val_charts, val_acc))

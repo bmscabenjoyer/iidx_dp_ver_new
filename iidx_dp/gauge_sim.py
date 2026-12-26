@@ -71,6 +71,41 @@ def _soft_clamp(x: Tensor, lo: float, hi: float, beta: float) -> Tensor:
     return _soft_min(_soft_max(x, lo, beta), hi, beta)
 
 
+def _groove_scan(
+    delta: Tensor, active: Tensor, clamp_beta: float, *, return_traj: bool = True
+) -> tuple[Tensor, Tensor | None]:
+    bsz, steps = delta.shape
+    g = torch.full((bsz,), 22.0, dtype=delta.dtype, device=delta.device)
+    traj_list: list[Tensor] | None = [] if return_traj else None
+    for t in range(steps):
+        x = g + delta[:, t]
+        x = 2.0 + F.softplus(x - 2.0, beta=clamp_beta)
+        g_cand = 100.0 - F.softplus(100.0 - x, beta=clamp_beta)
+        g = torch.where(active[:, t], g_cand, g)
+        if traj_list is not None:
+            traj_list.append(g)
+    return g, (torch.stack(traj_list, dim=1) if traj_list is not None else None)
+
+
+def _survival_scan(
+    delta: Tensor, active: Tensor, rho_low: Tensor, clamp_beta: float
+) -> Tensor:
+    bsz, steps = delta.shape
+    g = torch.full((bsz,), 100.0, dtype=delta.dtype, device=delta.device)
+    traj_list: list[Tensor] = []
+    one_minus_rho = 1.0 - rho_low
+    for t in range(steps):
+        d = delta[:, t]
+        neg_drain = F.relu(-d)
+        d30 = F.softplus(g - 30.0, beta=4.0)
+        below30 = F.softplus(neg_drain - d30, beta=4.0) - F.softplus(-d30, beta=4.0)
+        g_step = g + d + one_minus_rho * below30
+        g_cand = 100.0 - F.softplus(100.0 - g_step, beta=clamp_beta)
+        g = torch.where(active[:, t], g_cand, g)
+        traj_list.append(g)
+    return torch.stack(traj_list, dim=1)
+
+
 def hc_low_life_step(
     gauge: Tensor, delta: Tensor, rho_low: Tensor
 ) -> Tensor:
@@ -255,14 +290,9 @@ class DifferentiableGaugeSimulator(nn.Module):
                 h_val = h_ec + F.softplus(self.raw_dh_nc)
 
             delta = r[:, None] * hits - l_val * misses - h_val * hcn_fail
-            g = torch.full((bsz,), 22.0, dtype=d_eff.dtype, device=d_eff.device)
-            traj: list[Tensor] = []
-            for t in range(steps):
-                g_cand = _soft_clamp(g + delta[:, t], 2.0, 100.0, self.clamp_beta)
-                g = torch.where(active[:, t], g_cand, g)
-                traj.append(g)
-            traj_t = torch.stack(traj, dim=1)
-            return g - 80.0, traj_t
+            g_end, traj_t = _groove_scan(delta, active, self.clamp_beta, return_traj=True)
+            assert traj_t is not None
+            return g_end - 80.0, traj_t
 
         if gauge in ("hc", "exh"):
             l_hc = F.softplus(self.raw_l_hc) + 0.1
@@ -270,27 +300,15 @@ class DifferentiableGaugeSimulator(nn.Module):
             if gauge == "hc":
                 r_val = F.softplus(self.raw_r_hc) + 1e-3
                 l_val, h_val = l_hc, h_hc
-                use_relief = True
-                rho_low = 0.2 + 0.7 * torch.sigmoid(self.raw_rho_low)
+                rho_low = (0.2 + 0.7 * torch.sigmoid(self.raw_rho_low)).expand(bsz)
             else:
                 r_val = F.softplus(self.raw_r_exh) + 1e-3
                 l_val = l_hc + F.softplus(self.raw_dl_exh)
                 h_val = h_hc + F.softplus(self.raw_dh_exh)
-                use_relief = False
-                rho_low = torch.ones((), dtype=d_eff.dtype, device=d_eff.device)
+                rho_low = torch.ones((bsz,), dtype=d_eff.dtype, device=d_eff.device)
 
             delta = r_val * hits - l_val * misses - h_val * hcn_fail
-            g = torch.full((bsz,), 100.0, dtype=d_eff.dtype, device=d_eff.device)
-            traj = []
-            for t in range(steps):
-                if use_relief:
-                    g_step = hc_low_life_step(g, delta[:, t], rho_low)
-                else:
-                    g_step = g + delta[:, t]
-                g_cand = _soft_min(g_step, 100.0, self.clamp_beta)
-                g = torch.where(active[:, t], g_cand, g)
-                traj.append(g)
-            traj_t = torch.stack(traj, dim=1)
+            traj_t = _survival_scan(delta, active, rho_low, self.clamp_beta)
 
             has_active = active.any(dim=1, keepdim=True)
             eff_mask = torch.where(has_active, active, meta.valid)
@@ -367,20 +385,80 @@ class DifferentiableGaugeSimulator(nn.Module):
         bsz = d_t.shape[0]
         d_eff, fatigue = self._compute_fatigue(d_t, meta)
 
-        s_star: dict[str, Tensor] = {}
-        trajs: dict[str, Tensor] | None = {} if return_trajectories else None
+        # Pair EC+NC into one (2*B, T) groove scan and HC+EXH into one (2*B, T) survival scan.
+        active = meta.valid & (~meta.is_rest)
+        active_2 = torch.cat((active, active), dim=0)
+        d_eff_2 = torch.cat((d_eff, d_eff), dim=0)
+        n_j = torch.where(active, meta.n_judged.to(dtype=d_eff.dtype), torch.zeros_like(d_eff))
+        hcn_s = torch.where(active, meta.hcn_lane_s.to(dtype=d_eff.dtype), torch.zeros_like(d_eff))
+        n_j_2 = torch.cat((n_j, n_j), dim=0)
+        hcn_s_2 = torch.cat((hcn_s, hcn_s), dim=0)
+        alpha = F.softplus(self.raw_alpha) + 1e-3
+        total_n = meta.chart_total_judged.to(dtype=d_eff.dtype).clamp(min=1.0)
 
-        for gauge in SIM_GAUGE_NAMES:
-            def _margin(s_cand: Tensor, g_name: str = gauge) -> Tensor:
-                m_val, _ = self.simulate_gauge(g_name, s_cand, d_eff, meta)
-                return m_val
+        # Groove pair (EC, NC).
+        r_ec = (F.softplus(self.raw_c_gain_ec) + 1.0) / (total_n + F.softplus(self.raw_n0_ec) + 1.0)
+        r_nc = (F.softplus(self.raw_c_gain_nc) + 1.0) / (total_n + F.softplus(self.raw_n0_nc) + 1.0)
+        l_ec = F.softplus(self.raw_l_ec) + 0.1
+        l_nc = l_ec + F.softplus(self.raw_dl_nc)
+        h_ec = F.softplus(self.raw_h_ec)
+        h_nc = h_ec + F.softplus(self.raw_dh_nc)
+        r_grv = torch.cat((r_ec, r_nc), dim=0)[:, None]
+        l_grv = torch.cat((l_ec.expand(bsz), l_nc.expand(bsz)), dim=0)[:, None]
+        h_grv = torch.cat((h_ec.expand(bsz), h_nc.expand(bsz)), dim=0)[:, None]
 
-            s_g = self._solve_critical_skill(_margin, bsz, d_eff.dtype, d_eff.device)
-            s_star[gauge] = s_g
-            if trajs is not None:
-                with torch.no_grad():
-                    _, tr = self.simulate_gauge(gauge, s_g.detach(), d_eff.detach(), meta)
-                trajs[gauge] = tr
+        def _groove_margin(s_cand: Tensor) -> Tensor:
+            s_col = s_cand[:, None]
+            p_m = torch.sigmoid(alpha * (d_eff_2 - s_col))
+            p_h = torch.sigmoid(alpha * (d_eff_2 + self.delta_hcn - s_col))
+            delta = r_grv * (n_j_2 * (1.0 - p_m)) - l_grv * (n_j_2 * p_m) - h_grv * (hcn_s_2 * p_h)
+            g_end, _ = _groove_scan(delta, active_2, self.clamp_beta, return_traj=False)
+            return g_end - 80.0
+
+        s_grv = self._solve_critical_skill(_groove_margin, 2 * bsz, d_eff.dtype, d_eff.device)
+
+        # Survival pair (HC, EXH).
+        r_hc = F.softplus(self.raw_r_hc) + 1e-3
+        r_exh = F.softplus(self.raw_r_exh) + 1e-3
+        l_hc = F.softplus(self.raw_l_hc) + 0.1
+        l_exh = l_hc + F.softplus(self.raw_dl_exh)
+        h_hc = F.softplus(self.raw_h_hc)
+        h_exh = h_hc + F.softplus(self.raw_dh_exh)
+        rho_hc = 0.2 + 0.7 * torch.sigmoid(self.raw_rho_low)
+        r_srv = torch.cat((r_hc.expand(bsz), r_exh.expand(bsz)), dim=0)[:, None]
+        l_srv = torch.cat((l_hc.expand(bsz), l_exh.expand(bsz)), dim=0)[:, None]
+        h_srv = torch.cat((h_hc.expand(bsz), h_exh.expand(bsz)), dim=0)[:, None]
+        rho_srv = torch.cat(
+            (rho_hc.expand(bsz), torch.ones((bsz,), dtype=d_eff.dtype, device=d_eff.device)), dim=0
+        )
+        has_active = active.any(dim=1, keepdim=True)
+        eff_mask_2 = torch.cat((torch.where(has_active, active, meta.valid),) * 2, dim=0)
+        tau = self.softmin_tau
+
+        def _survival_margin(s_cand: Tensor) -> Tensor:
+            s_col = s_cand[:, None]
+            p_m = torch.sigmoid(alpha * (d_eff_2 - s_col))
+            p_h = torch.sigmoid(alpha * (d_eff_2 + self.delta_hcn - s_col))
+            delta = r_srv * (n_j_2 * (1.0 - p_m)) - l_srv * (n_j_2 * p_m) - h_srv * (hcn_s_2 * p_h)
+            traj_t = _survival_scan(delta, active_2, rho_srv, self.clamp_beta)
+            masked_g = torch.where(eff_mask_2, traj_t, torch.full_like(traj_t, 1e4))
+            return -tau * torch.logsumexp(-masked_g / tau, dim=1)
+
+        s_srv = self._solve_critical_skill(_survival_margin, 2 * bsz, d_eff.dtype, d_eff.device)
+
+        s_star = {
+            "ec": s_grv[:bsz],
+            "nc": s_grv[bsz:],
+            "hc": s_srv[:bsz],
+            "exh": s_srv[bsz:],
+        }
+        trajs: dict[str, Tensor] | None = None
+        if return_trajectories:
+            trajs = {}
+            with torch.no_grad():
+                for gauge in SIM_GAUGE_NAMES:
+                    _, tr = self.simulate_gauge(gauge, s_star[gauge].detach(), d_eff.detach(), meta)
+                    trajs[gauge] = tr
 
         pred = {
             "hc": s_star["hc"],

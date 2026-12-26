@@ -48,6 +48,31 @@ class SubUnitFeatureBatch:
     segment_idx: Tensor  # (B, T) int64
     meta: GaugeMetaBatch
 
+    def select_rows(self, idx: Tensor) -> SubUnitFeatureBatch:
+        """Index a minibatch along dim 0 and trim padding to the batch max valid length."""
+        val = self.meta.valid.index_select(0, idx)
+        any_valid = val.any(dim=0)
+        max_t = int(torch.nonzero(any_valid, as_tuple=False)[-1].item()) + 1 if bool(any_valid.any()) else 1
+        meta = GaugeMetaBatch(
+            n_judged=self.meta.n_judged.index_select(0, idx)[:, :max_t],
+            duration_s=self.meta.duration_s.index_select(0, idx)[:, :max_t],
+            hcn_lane_s=self.meta.hcn_lane_s.index_select(0, idx)[:, :max_t],
+            is_rest=self.meta.is_rest.index_select(0, idx)[:, :max_t],
+            valid=val[:, :max_t],
+            chart_total_judged=self.meta.chart_total_judged.index_select(0, idx),
+        )
+        return SubUnitFeatureBatch(
+            h_1p=self.h_1p.index_select(0, idx)[:, :max_t],
+            h_2p=self.h_2p.index_select(0, idx)[:, :max_t],
+            d_1p=self.d_1p.index_select(0, idx)[:, :max_t],
+            d_2p=self.d_2p.index_select(0, idx)[:, :max_t],
+            has_ev_1p=self.has_ev_1p.index_select(0, idx)[:, :max_t],
+            has_ev_2p=self.has_ev_2p.index_select(0, idx)[:, :max_t],
+            x_exp=self.x_exp.index_select(0, idx)[:, :max_t],
+            segment_idx=self.segment_idx.index_select(0, idx)[:, :max_t],
+            meta=meta,
+        )
+
 
 @dataclass(frozen=True)
 class FoldScaler:
