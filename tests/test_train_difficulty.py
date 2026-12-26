@@ -1,0 +1,123 @@
+"""Offline synthetic unit tests for song-grouped CV trainer and metrics."""
+
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from iidx_dp.difficulty_features import EXPLICIT_DIFF_DIM, ChartDifficultyCache
+from iidx_dp.train_difficulty import (
+    compute_metrics,
+    make_song_group_folds,
+    run_cv_experiment,
+    spearman_corr,
+)
+
+
+def _dummy_cache_chart(idx: int, group_id: str, split: str = "train") -> ChartDifficultyCache:
+    rng = np.random.default_rng(idx + 100)
+    t = 6
+    base = 4.0 + 0.4 * (idx % 10)
+    n_j = rng.uniform(25.0, 50.0, size=t).astype(np.float32)
+    x_exp = rng.normal(loc=base * 0.2, scale=0.5, size=(t, EXPLICIT_DIFF_DIM)).astype(np.float32)
+    return ChartDifficultyCache(
+        chart_idx=idx,
+        chart_id=f"c_{idx}",
+        song_group_id=group_id,
+        split=split,
+        title=f"Song {idx}",
+        diftype="ANOTHER",
+        level=12,
+        labels={
+            "ec": float(base),
+            "hc": float(base + 3.0),
+            "exh": float(base + 6.0),
+            "zasa": float(11.8 + 0.08 * (idx % 10)),
+        },
+        segments=[
+            {
+                "segment_index": s,
+                "start_ms": float(s * 3000),
+                "end_ms": float((s + 1) * 3000),
+                "start_beat": float(s * 8),
+                "end_beat": float((s + 1) * 8),
+                "is_rest": False,
+                "split_reason": "start" if s == 0 else "pattern",
+                "eff_bpm": 160.0,
+                "n_events": 40,
+            }
+            for s in range(3)
+        ],
+        subunit_segment_idx=np.array([0, 0, 1, 1, 2, 2], dtype=np.int32),
+        subunit_start_ms=np.arange(t, dtype=np.float32) * 1500.0,
+        subunit_end_ms=(np.arange(t, dtype=np.float32) + 1.0) * 1500.0,
+        subunit_start_beat=np.arange(t, dtype=np.float32) * 4.0,
+        subunit_end_beat=(np.arange(t, dtype=np.float32) + 1.0) * 4.0,
+        h_1p=rng.normal(size=(t, 16)).astype(np.float32),
+        h_2p=rng.normal(size=(t, 16)).astype(np.float32),
+        d_1p=rng.normal(size=(t, 32)).astype(np.float32),
+        d_2p=rng.normal(size=(t, 32)).astype(np.float32),
+        has_ev_1p=np.ones(t, dtype=bool),
+        has_ev_2p=np.ones(t, dtype=bool),
+        x_exp=x_exp,
+        n_judged=n_j,
+        duration_s=np.full(t, 1.5, dtype=np.float32),
+        hcn_lane_s=np.zeros(t, dtype=np.float32),
+        cn_lane_s=np.zeros(t, dtype=np.float32),
+        is_rest=np.zeros(t, dtype=bool),
+        chart_total_judged=float(n_j.sum()),
+    )
+
+
+class TestTrainDifficulty(unittest.TestCase):
+    def test_song_group_folds_zero_leakage(self) -> None:
+        # 15 charts across 6 song groups (some songs have 3 charts).
+        groups = ["g0", "g0", "g0", "g1", "g1", "g2", "g2", "g2", "g3", "g3", "g4", "g4", "g5", "g5", "g5"]
+        charts = [_dummy_cache_chart(i, g) for i, g in enumerate(groups)]
+        folds = make_song_group_folds(charts, n_folds=3)
+        seen_val: list[int] = []
+        for tr_idx, va_idx in folds:
+            tr_groups = {charts[i].song_group_id for i in tr_idx}
+            va_groups = {charts[i].song_group_id for i in va_idx}
+            self.assertEqual(len(tr_groups & va_groups), 0)
+            seen_val.extend(va_idx)
+        self.assertEqual(sorted(seen_val), list(range(len(charts))))
+
+    def test_spearman_and_metrics(self) -> None:
+        a = np.array([1.0, 2.0, 2.0, 4.0, 5.0])
+        self.assertAlmostEqual(spearman_corr(a, a), 1.0, places=6)
+        self.assertAlmostEqual(spearman_corr(a, -a), -1.0, places=6)
+
+        charts = [_dummy_cache_chart(i, f"g{i}") for i in range(4)]
+        preds = {
+            "ec": np.array([c.labels["ec"] + 0.5 for c in charts]),
+            "hc": np.array([c.labels["hc"] - 0.5 for c in charts]),
+            "exh": np.array([c.labels["exh"] for c in charts]),
+            "zasa": np.array([c.labels["zasa"] for c in charts]),
+        }
+        m = compute_metrics(charts, preds)
+        self.assertAlmostEqual(m["ec_mae"], 0.5, places=6)
+        self.assertAlmostEqual(m["gap_hc_ec_mae"], 1.0, places=6)
+        self.assertAlmostEqual(m["order_violation_rate"], 0.0, places=6)
+
+    def test_smoke_cv_b0_b2_m0_m1(self) -> None:
+        charts = [_dummy_cache_chart(i, f"g{i // 2}") for i in range(12)]
+        val_charts = [_dummy_cache_chart(100 + i, f"vg{i}", split="val") for i in range(4)]
+        for variant in ("B0", "B2", "M0", "M1"):
+            res = run_cv_experiment(
+                variant,
+                charts,
+                val_charts=val_charts,
+                n_folds=3,
+                seeds=(42,),
+                epochs=2,
+                batch_size=6,
+                patience=2,
+            )
+            self.assertTrue(np.isfinite(res["cv_mean"]["hc_mae"]), f"{variant} non-finite CV MAE")
+            self.assertTrue(np.isfinite(res["val_ensemble_metrics"]["hc_mae"]), f"{variant} non-finite val MAE")
+
+
+if __name__ == "__main__":
+    unittest.main()
