@@ -38,6 +38,10 @@ def _dummy_cache_chart(idx: int, group_id: str, split: str = "train") -> ChartDi
         segments=[
             {
                 "segment_index": s,
+                "unit_start": s * 2,
+                "unit_end": (s + 1) * 2,
+                "start_event_idx": s * 2,
+                "end_event_idx": (s + 1) * 2,
                 "start_ms": float(s * 3000),
                 "end_ms": float((s + 1) * 3000),
                 "start_beat": float(s * 8),
@@ -50,10 +54,14 @@ def _dummy_cache_chart(idx: int, group_id: str, split: str = "train") -> ChartDi
             for s in range(3)
         ],
         subunit_segment_idx=np.array([0, 0, 1, 1, 2, 2], dtype=np.int32),
-        subunit_start_ms=np.arange(t, dtype=np.float32) * 1500.0,
-        subunit_end_ms=(np.arange(t, dtype=np.float32) + 1.0) * 1500.0,
-        subunit_start_beat=np.arange(t, dtype=np.float32) * 4.0,
-        subunit_end_beat=(np.arange(t, dtype=np.float32) + 1.0) * 4.0,
+        subunit_start_event_idx=np.arange(t, dtype=np.int64),
+        subunit_end_event_idx=np.arange(t, dtype=np.int64) + 1,
+        subunit_start_ms=np.arange(t, dtype=np.float64) * 1500.0,
+        subunit_end_ms=(np.arange(t, dtype=np.float64) + 1.0) * 1500.0,
+        subunit_start_beat=np.arange(t, dtype=np.float64) * 4.0,
+        subunit_end_beat=(np.arange(t, dtype=np.float64) + 1.0) * 4.0,
+        subunit_eff_bpm=np.full(t, 160.0, dtype=np.float64),
+        subunit_local_bpm_log_jump=np.zeros(t, dtype=np.float64),
         h_1p=rng.normal(size=(t, 16)).astype(np.float32),
         h_2p=rng.normal(size=(t, 16)).astype(np.float32),
         d_1p=rng.normal(size=(t, 32)).astype(np.float32),
@@ -67,6 +75,9 @@ def _dummy_cache_chart(idx: int, group_id: str, split: str = "train") -> ChartDi
         cn_lane_s=np.zeros(t, dtype=np.float32),
         is_rest=np.zeros(t, dtype=bool),
         chart_total_judged=float(n_j.sum()),
+        has_soflan_meta=True,
+        slow_read_log=np.zeros(t, dtype=np.float32),
+        no_rest_bpm_jump=np.zeros(t, dtype=np.float32),
     )
 
 
