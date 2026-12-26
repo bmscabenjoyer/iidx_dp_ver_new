@@ -386,3 +386,29 @@ similarity claim follows from these nine probes.
   - Every core architectural hypothesis won cleanly across 3 seeds in both CV and untouched `val`: frozen Stage 1/2 backbone (`-0.213` avg MAE vs. `B1`), differentiable gauge simulator (`-0.102` CV / `-0.094` `val` vs. `B2` with `3–6×` lower cross-seed variance and `-0.073` `val` `HC-EC` gap MAE), and sub-unit anti-dilution (`-0.049` CV vs. `A1`).
   - `A2` (`FLIP+MIR+MIR` mirror-invariant sub-unit scorer + differentiable gauge simulator) beat side-aware `M0`/`M1` on both CV (`0.816` vs. `0.825–0.831`) and untouched `val` (`0.689` vs. `0.718`), consistent with players freely applying `FLIP+MIR+MIR` on DP12 and smaller parameter variance on `494` charts.
   - **Keep experimental** on `exp/dp-difficulty`. Promising next controlled follow-ups: (1) combine `A2` + stamina (`use_stamina=True`), (2) add DP10–11 `Zasa`-only charts (`+1,235` train charts), (3) multi-seed Stage 2 backbone ensemble (`seed 42/43/44` Run 9 checkpoints), and (4) inspect `difficulty_report_val_a2.html` for human qualitative play-feel checks.
+
+### Run 11: Residual Error Audit & 4-Step Controlled Improvement Ladder on `A2` (`exp/dp-difficulty`)
+
+- **ID / Branch:** `exp/dp-difficulty` (controlled ablations on top of Run 10 `A2` at `30030bb`)
+- **Date:** `2026-12-26`
+- **Data / Fingerprint:** Same non-test DP12 split (`22f5589bd125...`, `train = 494`, `val = 128` untouched for all CV gates, `test = 143` strictly sealed).
+- **Pre-Experiment Residual Audit of Run 10 `A2` (diagnostic, `train` OOF & `val` separated):**
+  - *Abrupt BPM changes (soflan):* Largest systematic under-prediction source on both splits. Severe BPM ratio (`>=1.5x`) `train` OOF bias: `EC +0.89, HC +0.84, EXH +0.73`; no-rest BPM jump bias: `train` `EC +1.09, HC +0.87`, `val` `EC +0.91, HC +0.82, EXH +0.59` (`val` residual corr `HC +0.246, EXH +0.231`).
+  - *Rapid scratch streams (`S→S`):* Absent from the 40-d explicit feature set (`val` `max_1s_scr` residual corr `EXH +0.265, HC +0.206`; largest `val` EXH under-predictions: `灼熱Beach Side Bunny +2.05`, `Level 5 +1.51`, `Peaktime Booster +1.17`).
+  - *Ring-finger trills & far jump landings:* `2↔3 ≤ 160 ms` (`train` OOF corr `EC +0.142, HC +0.161`) and `S↔4..7 ≤ 250 ms` (`val` corr `EXH +0.182`).
+- **Controlled Single-Variable Steps (song-grouped 5-fold CV on `train` `n = 494`, seeds `42, 43, 44`, `epochs=60`, `batch_size=64`, `patience=15`, `bisect_steps=16`; `val` untouched):**
+
+| Step / Variant | Single Change vs. `A2` (`40-d`) | `EC` MAE ($\rho$) | `HC` MAE ($\rho$) | `EXH` MAE ($\rho$) | `Zasa` MAE | `HC−EC` MAE | `EXH−HC` MAE | Ereter Avg MAE | Verdict |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (`Run 10 A2`)** | `FLIP+MIR+MIR`, 40-d, no stamina | `1.0959 ± .0167` (`0.8540`) | `0.7679 ± .0115` (`0.8721`) | **`0.5854 ± .0081`** (**`0.8492`**) | `0.0871` | `0.7167` | `0.3936` | **`0.8164 ± .0058`** | **Keep** |
+| **Step 1 (`S1`)** | `A2` + `use_stamina=True` | `1.0976 ± .0120` (`0.8510`) | `0.7775 ± .0164` (`0.8702`) | `0.5951 ± .0022` (`0.8463`) | `0.0880` | `0.7142` | `0.3957` | `0.8234 ± .0030` (`+0.0070`) | **Reject** |
+| **Step 2 (`S2`)** | `A2` + sparse `log1p` + `exp_std_floor=0.25` | `1.1124 ± .0248` (`0.8491`) | `0.7923 ± .0066` (`0.8640`) | `0.6182 ± .0045` (`0.8343`) | `0.0876` | `0.7184` | `0.3900` | `0.8410 ± .0089` (`+0.0246`) | **Reject** |
+| *Step 3 (`S3` raw, confounded)* | *`A2` + 14 mech feats via `float32`-quantized cache refresh* | *`1.1025 ± .0253` (`0.8513`)* | *`0.7787 ± .0120` (`0.8661`)* | *`0.6113 ± .0084` (`0.8355`)* | *`0.0864`* | *`0.7298`* | *`0.3789`* | *`0.8308 ± .0140` (`+0.0144`)* | *Invalid (`f32` bug)* |
+| **Step 3 (`S3` clean)** | `A2` + 14 mech feats (`54-d`, exact `float64` `0.0` parity on `0..39`) | `1.0946 ± .0322` (`0.8526`) | `0.7674 ± .0143` (`0.8692`) | `0.6018 ± .0066` (`0.8381`) | `0.0866` | `0.7181` | `0.3896` | `0.8213 ± .0167` (`+0.0049`) | **Reject** |
+| **Step 4 (`S4`)** | `A2` (`40-d`) + 2 non-negative simulator soflan params (`γ_slow`, `γ_jump`) | `1.0987 ± .0113` (`0.8549`) | `0.7659 ± .0160` (`0.8733`) | `0.5859 ± .0083` (`0.8477`) | `0.0881` | `0.7202` | `0.3974` | `0.8168 ± .0069` (`+0.0005`) | **Reject** |
+
+- **Methodological Catch & Key Takeaways:**
+  - *`float32` boundary quantization bug:* Refreshing `x_exp` from `float32`-saved `subunit_start_ms` shifted boundary notes across adjacent sub-units on `55.2%` of sub-units (`+0.0095` confounder on `S3`). Reconstructing exact `float64` sub-units via `build_atomic_units` + `build_subunits` verified `max_diff = 0.0` across all `622` charts on baseline cols `0..39`; any future cache rebuild should store `subunit_start_ms`/`end_ms` in `float64`.
+  - *Small-sample MLP sensitivity (`n = 494`):* Adding 14 sparse explicit inputs (`40 → 54`) into `SegmentLocalDifficultyScorer` nearly tripled cross-seed variance (`±0.0058 → ±0.0167`) and systematically hurt peak-sensitive `EXH` (`+0.0165`) across all 3 seeds.
+  - *Rare-event & low-signal limits of direct penalty/scaling tweaks:* `exp_std_floor=0.25` (`S2`) over-damped real sparse pattern spikes (`+0.0246`); `stamina` on `A2` (`S1`) added variance without improving `HC`/`EXH`; and adding 2 additive chart-level soflan scalars (`S4`) affected only `27–45/494` charts (`5–9%`) and yielded statistically flat CV (`+0.0005`, slight `HC ρ +0.0012`).
+  - **Decision:** Reject `S1`–`S4`, keep `Run 10 A2` (`30030bb`, CV `0.8164`, untouched `val` `0.689`) as the active difficulty model on `exp/dp-difficulty`, and do not spend untouched `val` on non-improving candidates. Clean working tree confirmed at `30030bb`.
