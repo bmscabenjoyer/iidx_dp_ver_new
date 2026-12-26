@@ -38,14 +38,11 @@ from iidx_dp.render_chart import (
     _lane_kind,
     _lane_x_and_width,
 )
-
-AXES_4: tuple[str, ...] = ("hand_pattern", "dp_coord", "dp_hold", "dp_sync")
-DEFAULT_4AXIS_WEIGHTS: dict[str, float] = {
-    "hand_pattern": 0.40,
-    "dp_coord": 0.35,
-    "dp_hold": 0.125,
-    "dp_sync": 0.125,
-}
+from iidx_dp.search_index import (
+    AXES_4,
+    DEFAULT_4AXIS_WEIGHTS,
+    SearchIndex,
+)
 
 
 def render_passage_ms_svg(
@@ -230,128 +227,6 @@ def render_passage_ms_svg(
 
     parts.append("</svg>")
     return "\n".join(parts)
-
-
-class SearchIndex:
-    """In-memory 4-axis search index loaded from `(index.npz, meta.json)`."""
-
-    def __init__(self, name: str, label: str, root: Path, corpus_fingerprint: str | None = None) -> None:
-        self.name = name
-        self.label = label
-        self.root = root
-        meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
-        if meta.get("test_sealed") is not True:
-            raise ValueError(f"Index {root} is not marked test_sealed=True")
-        if corpus_fingerprint is not None and meta.get("corpus_fingerprint") != corpus_fingerprint:
-            raise ValueError(f"Index {root} fingerprint does not match corpus")
-        self.meta = meta
-        self.records: list[dict[str, Any]] = meta["records"]
-        if any(r.get("split") not in ("train", "val") for r in self.records):
-            raise ValueError(f"Index {root} contains non-train/val or sealed test records")
-
-        with np.load(root / "index.npz", allow_pickle=False) as z:
-            self.axes: dict[str, np.ndarray] = {
-                k: np.asarray(z[k], dtype=np.float32) for k in AXES_4
-            }
-        n = len(self.records)
-        for k, arr in self.axes.items():
-            if arr.shape[0] != n:
-                raise ValueError(f"Axis {k} row count {arr.shape[0]} != {n}")
-
-        self.splits = np.array([r["split"] for r in self.records])
-        self.song_groups = np.array([r["song_group_id"] for r in self.records])
-        self.log_bpm = np.array([float(r["log_bpm"]) for r in self.records], dtype=np.float64)
-        self.n_events = np.array([int(r["n_events"]) for r in self.records], dtype=np.int32)
-        self.has_hold = np.array([bool(r["has_hold"]) for r in self.records], dtype=bool)
-        self.chart_idx_arr = np.array([int(r["chart_idx"]) for r in self.records], dtype=np.int64)
-
-        # Build chart directory for fast chart picker & segment timelines.
-        charts: dict[int, dict[str, Any]] = {}
-        self.by_chart: dict[int, list[int]] = {}
-        for pos, r in enumerate(self.records):
-            cid = int(r["chart_idx"])
-            self.by_chart.setdefault(cid, []).append(pos)
-            if cid not in charts:
-                charts[cid] = {
-                    "chart_idx": cid,
-                    "chart_id": r["chart_id"],
-                    "title": r["title"],
-                    "diftype": r["diftype"],
-                    "level": r["level"],
-                    "split": r["split"],
-                    "bpm": r["bpm"],
-                    "n_passages": 0,
-                    "has_hold": False,
-                }
-            charts[cid]["n_passages"] += 1
-            if r["has_hold"]:
-                charts[cid]["has_hold"] = True
-        self.charts = sorted(charts.values(), key=lambda c: (c["title"].lower(), c["diftype"]))
-
-    def search(
-        self,
-        query_id: int,
-        *,
-        weights: dict[str, float] | None = None,
-        k: int = 10,
-        bpm_tol: float = 0.0,
-        split_filter: str = "all",
-        hold_filter: str = "all",
-        min_events: int = 1,
-        exclude_same_song: bool = True,
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        if not (0 <= query_id < len(self.records)):
-            raise IndexError(f"query_id {query_id} out of range")
-        w = DEFAULT_4AXIS_WEIGHTS if weights is None else weights
-        # Renormalize weights over axes where the query vector is non-zero (handles hold-only queries).
-        active_w: dict[str, float] = {}
-        for a in AXES_4:
-            wa = max(0.0, float(w.get(a, 0.0)))
-            if wa > 0 and float(np.linalg.norm(self.axes[a][query_id])) > 1e-6:
-                active_w[a] = wa
-        total_w = sum(active_w.values())
-        if total_w <= 0:
-            active_w = {a: float(DEFAULT_4AXIS_WEIGHTS[a]) for a in AXES_4}
-            total_w = sum(active_w.values())
-
-        per_axis = {a: (self.axes[a] @ self.axes[a][query_id]) for a in AXES_4}
-        scores = np.zeros(len(self.records), dtype=np.float32)
-        for a, wa in active_w.items():
-            scores += (wa / total_w) * per_axis[a]
-
-        mask = self.n_events >= max(0, int(min_events))
-        mask[query_id] = False
-        if exclude_same_song:
-            mask &= self.song_groups != self.song_groups[query_id]
-        if bpm_tol > 0:
-            mask &= np.abs(self.log_bpm - self.log_bpm[query_id]) <= bpm_tol
-        if split_filter in ("train", "val"):
-            mask &= self.splits == split_filter
-        if hold_filter == "hold":
-            mask &= self.has_hold
-        elif hold_filter == "no_hold":
-            mask &= ~self.has_hold
-
-        valid_ids = np.flatnonzero(mask)
-        if len(valid_ids) == 0:
-            return self.records[query_id], []
-
-        top_n = min(max(1, int(k)), len(valid_ids))
-        sub_scores = scores[valid_ids]
-        part = np.argpartition(-sub_scores, top_n - 1)[:top_n]
-        ordered = valid_ids[part[np.argsort(-sub_scores[part])]]
-
-        hits: list[dict[str, Any]] = []
-        for rank, idx in enumerate(ordered.tolist(), start=1):
-            rec = dict(self.records[idx])
-            rec["rank"] = rank
-            rec["score"] = round(float(scores[idx]), 4)
-            rec["score_1h"] = round(float(per_axis["hand_pattern"][idx]), 3)
-            rec["score_2h"] = round(float(per_axis["dp_coord"][idx]), 3)
-            rec["score_hold"] = round(float(per_axis["dp_hold"][idx]), 3)
-            rec["score_sync"] = round(float(per_axis["dp_sync"][idx]), 3)
-            hits.append(rec)
-        return self.records[query_id], hits
 
 
 _UI_HTML = """<!doctype html>
@@ -750,12 +625,22 @@ def make_handler(corpus: Corpus, indices: dict[str, SearchIndex]):
                     qid = int(qs["id"][0])
                     if not (0 <= qid < len(idx.records)):
                         raise ValueError(f"query id {qid} out of range")
-                    weights = {
-                        "hand_pattern": float(qs.get("w_pat", ["0.40"])[0]),
-                        "dp_coord": float(qs.get("w_coord", ["0.35"])[0]),
-                        "dp_hold": float(qs.get("w_hold", ["0.125"])[0]),
-                        "dp_sync": float(qs.get("w_sync", ["0.125"])[0]),
-                    }
+                    axis_mode = qs.get("axis_mode", ["split"])[0]
+                    if axis_mode not in ("split", "combined"):
+                        raise ValueError(f"invalid axis_mode {axis_mode!r}")
+                    if axis_mode == "split":
+                        weights = {
+                            "hand_pattern": float(qs.get("w_pat", ["0.40"])[0]),
+                            "dp_coord": float(qs.get("w_coord", ["0.35"])[0]),
+                            "dp_hold": float(qs.get("w_hold", ["0.125"])[0]),
+                            "dp_sync": float(qs.get("w_sync", ["0.125"])[0]),
+                        }
+                    else:
+                        weights = {
+                            "hand_pattern": float(qs.get("w_pat", ["0.40"])[0]),
+                            "dp_coord": float(qs.get("w_coord", ["0.35"])[0]),
+                            "dp_explicit": float(qs.get("w_explicit", ["0.25"])[0]),
+                        }
                     bpm_tol = float(qs.get("bpm_tol", ["0.10"])[0])
                     if not all(math.isfinite(v) and v >= 0.0 for v in (*weights.values(), bpm_tol)):
                         raise ValueError("weights and bpm_tol must be finite and non-negative")
@@ -771,16 +656,21 @@ def make_handler(corpus: Corpus, indices: dict[str, SearchIndex]):
                 except (KeyError, ValueError) as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
-                q_rec, hits = idx.search(
-                    qid,
-                    weights=weights,
-                    k=k,
-                    bpm_tol=bpm_tol,
-                    split_filter=split_filter,
-                    hold_filter=hold_filter,
-                    min_events=min_events,
-                    exclude_same_song=exclude_same,
-                )
+                try:
+                    q_rec, hits = idx.search(
+                        qid,
+                        weights=weights,
+                        k=k,
+                        bpm_tol=bpm_tol,
+                        split_filter=split_filter,
+                        hold_filter=hold_filter,
+                        min_events=min_events,
+                        exclude_same_song=exclude_same,
+                        axis_mode=axis_mode,
+                    )
+                except (IndexError, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
                 self._send_json(
                     {
                         "query": _attach_svgs(q_rec),

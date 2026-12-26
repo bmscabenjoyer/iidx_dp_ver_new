@@ -20,6 +20,7 @@ from iidx_dp.corpus import (
     RAW_DP_LANES,
     TAP,
     ChartEvents,
+    SealedSplitError,
     time_at_beat,
 )
 from iidx_dp.dp_masking import extract_dp_window, mask_dp, unmasked_dp_inputs
@@ -682,11 +683,19 @@ class TestDPSegmentation(unittest.TestCase):
                 root / "index.npz",
                 hand_pattern=np.array([[1.0, 0.0], [0.9, math.sqrt(0.19)]], dtype=np.float32),
                 dp_coord=np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
-                dp_hold=np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
-                dp_sync=np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+                dp_hold=np.eye(2, 16, dtype=np.float32),
+                dp_sync=np.eye(2, 8, dtype=np.float32),
+                dp_explicit=np.eye(2, 24, dtype=np.float32),
             )
             (root / "meta.json").write_text(
-                json.dumps({"test_sealed": True, "corpus_fingerprint": "fp", "records": records}),
+                json.dumps(
+                    {
+                        "index_schema_version": 2,
+                        "test_sealed": True,
+                        "corpus_fingerprint": "fp",
+                        "records": records,
+                    }
+                ),
                 encoding="utf-8",
             )
             idx = SearchIndex("seg", "Segmented", root, "fp")
@@ -698,10 +707,17 @@ class TestDPSegmentation(unittest.TestCase):
             # Must refuse unsealed test records.
             records[1]["split"] = "test"
             (root / "meta.json").write_text(
-                json.dumps({"test_sealed": True, "corpus_fingerprint": "fp", "records": records}),
+                json.dumps(
+                    {
+                        "index_schema_version": 2,
+                        "test_sealed": True,
+                        "corpus_fingerprint": "fp",
+                        "records": records,
+                    }
+                ),
                 encoding="utf-8",
             )
-            with self.assertRaises(ValueError):
+            with self.assertRaises(SealedSplitError):
                 SearchIndex("seg", "Segmented", root, "fp")
 
 
