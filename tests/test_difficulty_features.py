@@ -23,6 +23,7 @@ from iidx_dp.corpus import (
     TAP,
     ChartEvents,
     Corpus,
+    SealedSplitError,
 )
 from iidx_dp.difficulty_features import (
     EXPLICIT_DIFF_DIM,
@@ -863,6 +864,182 @@ class TestDifficultyFeatures(unittest.TestCase):
                 ):
                     refresh_explicit_cache(old_dir, corpus_dir, out_dir)
                 self.assertFalse(out_dir.exists())
+
+    def test_refresh_rejects_unsafe_paths_and_unrelated_output_files(self) -> None:
+        rows = [
+            (
+                0.5 * i,
+                {1: int(TAP), 14: int(TAP)} if i % 2 == 0 else {4: int(TAP), 10: int(TAP)},
+            )
+            for i in range(32)
+        ]
+        ev = _make_bpm_chart(
+            rows, bpm_beats=(0.0, 4.0, 8.0), bpm_values=(100.0, 200.0, 100.0)
+        )
+        model, cal = _tiny_model_and_calibrator()
+        cfg = SegmentationConfig(coord_layer="final")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corpus_dir = _write_chart_corpus(root / "corpus", ev)
+            corpus = Corpus.open(corpus_dir, allow_test=False)
+            fresh = extract_chart_difficulty_features(
+                corpus.events(0),
+                model,
+                cal,
+                chart_idx=0,
+                song_group_id="g0",
+                split="train",
+                title="Synthetic Song",
+                diftype="ANOTHER",
+                level=12,
+                seg_cfg=cfg,
+            )
+            old_dir = root / "old_cache"
+            save_feature_cache(
+                [fresh],
+                old_dir,
+                metadata=_valid_cache_metadata(corpus.fingerprint),
+            )
+
+            for out_dir, message in (
+                (old_dir, "Refresh output must differ from input cache"),
+                (
+                    corpus_dir,
+                    "Refresh output overlaps source cache or corpus directory",
+                ),
+                (
+                    old_dir / "nested",
+                    "Refresh output overlaps source cache or corpus directory",
+                ),
+                (
+                    corpus_dir / "nested",
+                    "Refresh output overlaps source cache or corpus directory",
+                ),
+                (
+                    root,
+                    "Refresh output overlaps source cache or corpus directory",
+                ),
+            ):
+                with self.subTest(out_dir=str(out_dir)):
+                    with self.assertRaisesRegex(ValueError, f"^{message}$"):
+                        refresh_explicit_cache(old_dir, corpus_dir, out_dir)
+            self.assertTrue((old_dir / "meta.json").exists())
+
+            not_dir = root / "plain_file"
+            not_dir.write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, r"^Refresh output must be a directory or replaceable cache$"
+            ):
+                refresh_explicit_cache(old_dir, corpus_dir, not_dir)
+            self.assertEqual(not_dir.read_text(encoding="utf-8"), "x")
+
+            unrelated = root / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "notes.txt").write_text("keep", encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, r"^Refresh output contains unrelated files$"
+            ):
+                refresh_explicit_cache(old_dir, corpus_dir, unrelated)
+            self.assertTrue((unrelated / "notes.txt").exists())
+
+            subdir = root / "with_subdir"
+            subdir.mkdir()
+            (subdir / "features.npz").mkdir()
+            with self.assertRaisesRegex(
+                ValueError, r"^Refresh output contains unrelated files$"
+            ):
+                refresh_explicit_cache(old_dir, corpus_dir, subdir)
+
+            replaceable = root / "replaceable"
+            replaceable.mkdir()
+            (replaceable / "meta.json").write_text("{}", encoding="utf-8")
+            refresh_explicit_cache(old_dir, corpus_dir, replaceable)
+            loaded, _ = load_feature_cache(
+                replaceable, expected_corpus_fingerprint=corpus.fingerprint
+            )
+            self.assertEqual(len(loaded), 1)
+
+    def test_cache_sealed_split_rejected_before_features_access(self) -> None:
+        rows = [(0.5 * i, {1: int(TAP), 14: int(TAP)}) for i in range(16)]
+        ev = _make_chart(rows, bpm=150.0)
+        model, cal = _tiny_model_and_calibrator()
+        ch = extract_chart_difficulty_features(
+            ev, model, cal, seg_cfg=SegmentationConfig(coord_layer="final")
+        )
+        with tempfile.TemporaryDirectory() as td:
+            save_feature_cache([ch], td, metadata=_valid_cache_metadata("a" * 64))
+            meta_path = Path(td) / "meta.json"
+            original = json.loads(meta_path.read_text(encoding="utf-8"))
+            mutators = (
+                lambda meta: meta["splits"].append("test"),
+                lambda meta: meta["charts"][0].__setitem__("split", "test"),
+            )
+            for mutate in mutators:
+                meta = json.loads(json.dumps(original))
+                mutate(meta)
+                meta_path.write_text(
+                    json.dumps(meta, indent=2, allow_nan=False), encoding="utf-8"
+                )
+                with (
+                    mock.patch(
+                        "iidx_dp.difficulty_features._sha256_file",
+                        side_effect=AssertionError("sha256 must not run"),
+                    ) as sha_mock,
+                    mock.patch(
+                        "iidx_dp.difficulty_features.np.load",
+                        side_effect=AssertionError("np.load must not run"),
+                    ) as load_mock,
+                ):
+                    with self.assertRaises(SealedSplitError):
+                        load_feature_cache(td)
+                    self.assertEqual(sha_mock.call_count, 0)
+                    self.assertEqual(load_mock.call_count, 0)
+
+    def test_refresh_rejects_cached_duration_mismatch(self) -> None:
+        rows = [
+            (
+                0.5 * i,
+                {1: int(TAP), 14: int(TAP)} if i % 2 == 0 else {4: int(TAP), 10: int(TAP)},
+            )
+            for i in range(32)
+        ]
+        ev = _make_bpm_chart(
+            rows, bpm_beats=(0.0, 4.0, 8.0), bpm_values=(100.0, 200.0, 100.0)
+        )
+        model, cal = _tiny_model_and_calibrator()
+        cfg = SegmentationConfig(coord_layer="final")
+        with tempfile.TemporaryDirectory() as td:
+            corpus_dir = _write_chart_corpus(Path(td) / "corpus", ev)
+            corpus = Corpus.open(corpus_dir, allow_test=False)
+            fresh = extract_chart_difficulty_features(
+                corpus.events(0),
+                model,
+                cal,
+                chart_idx=0,
+                song_group_id="g0",
+                split="train",
+                title="Synthetic Song",
+                diftype="ANOTHER",
+                level=12,
+                seg_cfg=cfg,
+            )
+            corrupted = replace(
+                fresh,
+                duration_s=(fresh.duration_s + 0.5).astype(np.float32),
+            )
+            old_dir = Path(td) / "old_cache"
+            save_feature_cache(
+                [corrupted],
+                old_dir,
+                metadata=_valid_cache_metadata(corpus.fingerprint),
+            )
+            out_dir = Path(td) / "out"
+            with self.assertRaisesRegex(
+                ValueError,
+                r"^Cached subunit alignment mismatch: duration_s mismatch$",
+            ):
+                refresh_explicit_cache(old_dir, corpus_dir, out_dir)
+            self.assertFalse(out_dir.exists())
 
     def test_cache_roundtrip_empty_chart(self) -> None:
         ev = ChartEvents(

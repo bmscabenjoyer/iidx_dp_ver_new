@@ -35,6 +35,7 @@ from iidx_dp.corpus import (
     TAP,
     ChartEvents,
     Corpus,
+    SealedSplitError,
     slice_events,
 )
 from iidx_dp.beat_time import beat_and_bpm_at_times
@@ -1204,6 +1205,7 @@ def _validate_cache_metadata(meta: dict) -> None:
     """Validate v2 cache metadata schema, fingerprints, and explicit schema contracts."""
     if not isinstance(meta, dict):
         raise ValueError("Unsupported feature cache schema; rebuild required")
+    _reject_sealed_cache_metadata(meta)
     if meta.get("schema_version") != FEATURE_CACHE_SCHEMA_VERSION:
         raise ValueError("Unsupported feature cache schema; rebuild required")
     for key, expected in (
@@ -1291,6 +1293,18 @@ def _validate_cache_metadata(meta: dict) -> None:
         raise ValueError("Invalid feature cache metadata")
     if any(not isinstance(m, dict) for m in charts_meta):
         raise ValueError("Invalid feature cache metadata")
+
+
+def _reject_sealed_cache_metadata(meta: dict) -> None:
+    """Reject test-split metadata before touching the feature archive."""
+    splits = meta.get("splits")
+    if isinstance(splits, (list, tuple)) and "test" in splits:
+        raise SealedSplitError("Cache contains forbidden test-split rows")
+    charts = meta.get("charts")
+    if isinstance(charts, list):
+        for entry in charts:
+            if isinstance(entry, dict) and entry.get("split") == "test":
+                raise SealedSplitError("Cache contains forbidden test-split rows")
 
 
 _CACHE_ARRAY_DTYPES: dict[str, np.dtype] = {
@@ -1533,6 +1547,8 @@ def load_feature_cache(
     """Load strictly validated v2 non-test `ChartDifficultyCache` objects and metadata."""
     root = Path(cache_dir)
     meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    if isinstance(meta, dict):
+        _reject_sealed_cache_metadata(meta)
     _validate_cache_metadata(meta)
     if (
         expected_corpus_fingerprint is not None
@@ -1548,8 +1564,6 @@ def load_feature_cache(
     _validate_cache_arrays(meta, arrays)
 
     chart_meta = meta["charts"]
-    if any(m["split"] == "test" for m in chart_meta):
-        raise ValueError("Cache contains forbidden test-split rows")
     offsets = arrays["offsets"]
     has_soflan_arr = arrays["has_soflan_meta"]
 
@@ -1660,8 +1674,30 @@ def refresh_explicit_cache(
     output_dir: str | Path,
 ) -> Path:
     """Recompute explicit features & soflan metadata from exact cached v2 subunit boundaries."""
-    if Path(old_cache_dir).resolve() == Path(output_dir).resolve():
+    old_p = Path(old_cache_dir).resolve()
+    corpus_p = Path(corpus_dir).resolve()
+    out_p = Path(output_dir).resolve()
+    if out_p == old_p:
         raise ValueError("Refresh output must differ from input cache")
+    if (
+        out_p == corpus_p
+        or out_p in old_p.parents
+        or old_p in out_p.parents
+        or out_p in corpus_p.parents
+        or corpus_p in out_p.parents
+    ):
+        raise ValueError("Refresh output overlaps source cache or corpus directory")
+    if out_p.exists():
+        if not out_p.is_dir():
+            raise ValueError("Refresh output must be a directory or replaceable cache")
+        allowed_entries = {"features.npz", "meta.json"}
+        for entry in out_p.iterdir():
+            if (
+                entry.name not in allowed_entries
+                or entry.is_symlink()
+                or not entry.is_file()
+            ):
+                raise ValueError("Refresh output contains unrelated files")
     corpus = Corpus.open(corpus_dir, allow_test=False)
     old_charts, old_meta = load_feature_cache(
         old_cache_dir, expected_corpus_fingerprint=corpus.fingerprint
@@ -1822,6 +1858,15 @@ def refresh_explicit_cache(
             if bool(ch.has_ev_1p[i]) != exp_1p or bool(ch.has_ev_2p[i]) != exp_2p:
                 raise ValueError("Cached subunit alignment mismatch")
 
+        expected_duration_s = np.array(
+            [su.duration_s for su in subunits], dtype=np.float32
+        )
+        if ch.duration_s.shape != expected_duration_s.shape or not np.allclose(
+            ch.duration_s, expected_duration_s, rtol=1e-5, atol=1e-4
+        ):
+            raise ValueError(
+                "Cached subunit alignment mismatch: duration_s mismatch"
+            )
         new_exp = _compute_explicit_matrix(ev, subunits)
         slow_read, no_rest_jump = compute_chart_soflan_metadata(
             ev,
@@ -1870,7 +1915,7 @@ def refresh_explicit_cache(
             )
         )
 
-    out_path = Path(output_dir)
+    out_path = out_p
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(
         tempfile.mkdtemp(prefix=f".{out_path.name}.tmp-", dir=str(out_path.parent))
