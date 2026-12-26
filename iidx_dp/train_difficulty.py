@@ -25,28 +25,29 @@ import torch
 from torch import nn
 
 from iidx_dp.difficulty_features import (
-    EXPLICIT_DIFF_NAMES,
-    EXPLICIT_PAIR_INDICES,
-    EXPLICIT_SIGNED_INDICES,
     ChartDifficultyCache,
     load_feature_cache,
 )
 from iidx_dp.difficulty_model import (
     AnalyticalPoolingBaseline,
     FoldScaler,
-    InputMode,
     SegmentLocalDifficultyScorer,
     SegmentedDifficultySystem,
     multi_gauge_loss,
     rollup_segment_difficulties,
+)
+from iidx_dp.difficulty_schema import (
+    ALL_VARIANTS,
+    EXPLICIT_DIFF_NAMES,
+    VariantSpec,
+    explicit_mirror_indices,
+    get_variant_spec,
 )
 from iidx_dp.gauge_sim import (
     GAUGE_NAMES,
     SIM_GAUGE_NAMES,
     DifferentiableGaugeSimulator,
 )
-
-ALL_VARIANTS: tuple[str, ...] = ("B0", "B1", "B2", "M0", "M1", "A1", "A2")
 
 
 def make_song_group_folds(
@@ -233,23 +234,41 @@ def _fit_predict_b0_fold(
     return preds
 
 
+def validate_variant_inputs(
+    spec: VariantSpec,
+    charts: list[ChartDifficultyCache],
+) -> None:
+    """Reject charts lacking complete soflan metadata when the variant requires it."""
+    if not spec.use_soflan_penalty:
+        return
+    for ch in charts:
+        has_meta = getattr(ch, "has_soflan_meta", None)
+        slow = getattr(ch, "slow_read_log", None)
+        jump = getattr(ch, "no_rest_bpm_jump", None)
+        if has_meta is not True or slow is None or jump is None:
+            raise ValueError("S4 requires complete soflan metadata")
+
+
+def _source_explicit_names(cache_meta: dict | None) -> tuple[str, ...]:
+    if cache_meta is None or "explicit_names" not in cache_meta:
+        return EXPLICIT_DIFF_NAMES
+    names = cache_meta["explicit_names"]
+    if not isinstance(names, (list, tuple)):
+        raise ValueError("Invalid cache metadata explicit_names")
+    return tuple(names)
+
+
 def build_variant_model(
     variant: str,
     *,
     c_hand: int,
     c_dp: int,
-    d_exp: int,
     bisect_steps: int = 18,
 ) -> tuple[nn.Module, bool]:
     """Instantiate `(model, collapse_to_segments)` for a named experiment variant."""
-    collapse = variant == "A1"
-    if variant == "B1":
-        input_mode: InputMode = "explicit_only"
-    elif variant == "A2":
-        input_mode = "mirror_invariant"
-    else:
-        input_mode = "full"
-
+    spec = get_variant_spec(variant)
+    d_exp = len(spec.explicit_names)
+    pair_idx, signed_idx = explicit_mirror_indices(spec.explicit_names)
     scorer = SegmentLocalDifficultyScorer(
         c_hand=c_hand,
         c_dp=c_dp,
@@ -258,15 +277,18 @@ def build_variant_model(
         hidden_dim=64,
         dropout=0.20,
         init_bias=8.0,
-        input_mode=input_mode,
-        explicit_pair_indices=EXPLICIT_PAIR_INDICES,
-        explicit_signed_indices=EXPLICIT_SIGNED_INDICES,
+        input_mode=spec.input_mode,
+        explicit_pair_indices=pair_idx,
+        explicit_signed_indices=signed_idx,
     )
-    if variant == "B2":
-        return AnalyticalPoolingBaseline(scorer), collapse
-    use_stamina = variant == "M1"
-    sim = DifferentiableGaugeSimulator(use_stamina=use_stamina, bisect_steps=bisect_steps)
-    return SegmentedDifficultySystem(scorer, sim), collapse
+    if not spec.use_simulator:
+        return AnalyticalPoolingBaseline(scorer), spec.collapse_to_segments
+    sim = DifferentiableGaugeSimulator(
+        use_stamina=spec.use_stamina,
+        use_soflan_penalty=spec.use_soflan_penalty,
+        bisect_steps=bisect_steps,
+    )
+    return SegmentedDifficultySystem(scorer, sim), spec.collapse_to_segments
 
 
 def _make_optimizer(model: nn.Module, scorer_lr: float, sim_lr: float) -> torch.optim.Optimizer:
@@ -389,21 +411,27 @@ def train_one_fold(
     patience: int = 25,
     bisect_steps: int = 18,
     device: str = "cpu",
+    cache_meta: dict | None = None,
 ) -> tuple[nn.Module, FoldScaler, bool, dict[str, np.ndarray], int]:
     """Train one CV fold with train-fold-only scaling and fold-val early stopping."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
+    spec = get_variant_spec(variant)
+    validate_variant_inputs(spec, tr_charts)
+    validate_variant_inputs(spec, va_charts)
+    source_names = _source_explicit_names(cache_meta)
     scaler = FoldScaler.fit(
         tr_charts,
-        explicit_pair_indices=EXPLICIT_PAIR_INDICES,
-        explicit_signed_indices=EXPLICIT_SIGNED_INDICES,
+        explicit_names=spec.explicit_names,
+        source_names=source_names,
+        log1p_names=spec.log1p_names,
+        exp_std_floor=spec.exp_std_floor,
     )
     c_hand = tr_charts[0].h_1p.shape[1]
     c_dp = tr_charts[0].d_1p.shape[1]
-    d_exp = tr_charts[0].x_exp.shape[1]
     model, collapse = build_variant_model(
-        variant, c_hand=c_hand, c_dp=c_dp, d_exp=d_exp, bisect_steps=bisect_steps
+        variant, c_hand=c_hand, c_dp=c_dp, bisect_steps=bisect_steps
     )
     model.to(device)
 
@@ -492,11 +520,11 @@ def run_cv_experiment(
     bisect_steps: int = 18,
     device: str = "cpu",
     save_dir: Path | None = None,
+    cache_meta: dict | None = None,
 ) -> dict:
     """Run song-grouped 5-fold CV across seeds, plus optional untouched `val` ensemble eval."""
-    folds = make_song_group_folds(train_charts, n_folds=n_folds)
-
     if variant == "B0":
+        folds = make_song_group_folds(train_charts, n_folds=n_folds)
         oof_preds = {g: np.zeros(len(train_charts), dtype=np.float64) for g in GAUGE_NAMES}
         for tr_idx, va_idx in folds:
             fp = _fit_predict_b0_fold(
@@ -518,6 +546,12 @@ def run_cv_experiment(
             result["val_ensemble_metrics"] = compute_metrics(val_charts, val_preds)
         return result
 
+    spec = get_variant_spec(variant)
+    validate_variant_inputs(spec, train_charts)
+    if val_charts:
+        validate_variant_inputs(spec, val_charts)
+
+    folds = make_song_group_folds(train_charts, n_folds=n_folds)
     per_seed_metrics: list[dict[str, float]] = []
     oof_seed_preds: list[dict[str, np.ndarray]] = []
     val_seed_metrics: list[dict[str, float]] = []
@@ -545,6 +579,7 @@ def run_cv_experiment(
                 patience=patience,
                 bisect_steps=bisect_steps,
                 device=device,
+                cache_meta=cache_meta,
             )
             best_epochs.append(ep)
             for g in GAUGE_NAMES:
@@ -786,6 +821,7 @@ def main(argv: list[str] | None = None) -> None:
             bisect_steps=args.bisect_steps,
             device=args.device,
             save_dir=out_dir if args.eval_val else None,
+            cache_meta=cache_meta,
         )
         summary[variant] = res
         dt = time.perf_counter() - vt0

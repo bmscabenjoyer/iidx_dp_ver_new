@@ -10,21 +10,27 @@ Strict locality invariant:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+import math
 
 import numpy as np
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from iidx_dp.difficulty_schema import (
+    EXPLICIT_DIFF_NAMES,
+    InputMode,
+    explicit_mirror_indices,
+    resolve_explicit_selection,
+    resolve_log1p_indices,
+)
 from iidx_dp.gauge_sim import (
     GAUGE_NAMES,
     DifferentiableGaugeSimulator,
     GaugeMetaBatch,
     GaugeSimOutput,
+    gauge_update_mask,
 )
-
-InputMode = Literal["full", "explicit_only", "mirror_invariant"]
 
 DEFAULT_GAUGE_WEIGHTS: dict[str, float] = {
     "ec": 1.0,
@@ -60,6 +66,16 @@ class SubUnitFeatureBatch:
             is_rest=self.meta.is_rest.index_select(0, idx)[:, :max_t],
             valid=val[:, :max_t],
             chart_total_judged=self.meta.chart_total_judged.index_select(0, idx),
+            slow_read_log=(
+                self.meta.slow_read_log.index_select(0, idx)[:, :max_t]
+                if self.meta.slow_read_log is not None
+                else None
+            ),
+            no_rest_bpm_jump=(
+                self.meta.no_rest_bpm_jump.index_select(0, idx)[:, :max_t]
+                if self.meta.no_rest_bpm_jump is not None
+                else None
+            ),
         )
         return SubUnitFeatureBatch(
             h_1p=self.h_1p.index_select(0, idx)[:, :max_t],
@@ -83,23 +99,47 @@ class FoldScaler:
     exp_mean: np.ndarray  # (D_exp,) float32
     exp_std: np.ndarray  # (D_exp,) float32
     target_std: dict[str, float]  # ec, hc, exh, zasa, hc_ec, exh_hc
+    explicit_names: tuple[str, ...]
+    source_indices: tuple[int, ...]
     clip_z: float = 6.0
+    log1p_indices: tuple[int, ...] = ()
+    exp_std_floor: float = 1e-3
+
+    @staticmethod
+    def _transform_exp(x: np.ndarray, log1p_indices: tuple[int, ...]) -> np.ndarray:
+        if not log1p_indices:
+            return x.astype(np.float64, copy=False)
+        out = x.astype(np.float64, copy=True)
+        idx = list(log1p_indices)
+        out[..., idx] = np.log1p(np.maximum(out[..., idx], 0.0))
+        return out
 
     @classmethod
     def fit(
         cls,
         charts: list,
         *,
+        explicit_names: tuple[str, ...],
+        source_names: tuple[str, ...],
         clip_z: float = 6.0,
-        explicit_pair_indices: tuple[tuple[int, int], ...] = (),
-        explicit_signed_indices: tuple[int, ...] = (),
+        log1p_names: tuple[str, ...] = (),
+        exp_std_floor: float = 1e-3,
     ) -> FoldScaler:
         """Fit shared canonical-hand backbone means, explicit scalers, and target stds.
 
-        When `explicit_pair_indices` / `explicit_signed_indices` are supplied,
-        paired 1P/2P features share pooled `(mean, std)` and signed balance features
-        stay zero-centered so `1P <-> 2P` swaps remain exact after scaling.
+        Explicit features are selected by name from the cache's `source_names`
+        and paired 1P/2P features share pooled `(mean, std)` while signed balance
+        features stay zero-centered, so `1P <-> 2P` swaps remain exact after scaling.
         """
+        if not (math.isfinite(exp_std_floor) and exp_std_floor > 0.0):
+            raise ValueError("Invalid exp_std_floor")
+        explicit_names = tuple(explicit_names)
+        source_names = tuple(source_names)
+        log1p_names = tuple(log1p_names)
+        source_indices = resolve_explicit_selection(explicit_names, source_names)
+        log1p_indices = resolve_log1p_indices(explicit_names, log1p_names)
+        pair_indices, signed_indices = explicit_mirror_indices(explicit_names)
+
         h_rows: list[np.ndarray] = []
         d_rows: list[np.ndarray] = []
         exp_rows: list[np.ndarray] = []
@@ -116,11 +156,14 @@ class FoldScaler:
             if m2.any():
                 h_rows.append(ch.h_2p[m2])
                 d_rows.append(ch.d_2p[m2])
-            exp_rows.append(ch.x_exp[active])
+            selected = ch.x_exp[:, source_indices]
+            selected = selected.astype(np.float64, copy=False)
+            selected = cls._transform_exp(selected, log1p_indices)
+            exp_rows.append(selected[active])
 
         c_h = charts[0].h_1p.shape[1]
         c_d = charts[0].d_1p.shape[1]
-        d_exp = charts[0].x_exp.shape[1]
+        d_exp = len(explicit_names)
 
         h_mean = (
             np.concatenate(h_rows, axis=0).mean(axis=0).astype(np.float32)
@@ -133,25 +176,28 @@ class FoldScaler:
             else np.zeros(c_d, dtype=np.float32)
         )
         if exp_rows:
-            all_exp = np.concatenate(exp_rows, axis=0).astype(np.float64)
+            all_exp = np.concatenate(exp_rows, axis=0).astype(np.float64, copy=False)
             exp_mean = all_exp.mean(axis=0)
-            exp_std = np.maximum(all_exp.std(axis=0), 1e-3)
-            for a, b in explicit_pair_indices:
+            exp_std = all_exp.std(axis=0)
+            for a, b in pair_indices:
                 pooled = np.concatenate((all_exp[:, a], all_exp[:, b]), axis=0)
                 pm = float(pooled.mean())
-                ps = max(float(pooled.std()), 1e-3)
+                ps = float(pooled.std())
                 exp_mean[a] = pm
                 exp_mean[b] = pm
                 exp_std[a] = ps
                 exp_std[b] = ps
-            for idx in explicit_signed_indices:
+            for idx in signed_indices:
                 exp_mean[idx] = 0.0
-                exp_std[idx] = max(float(np.sqrt(np.mean(all_exp[:, idx] ** 2))), 1e-3)
+                exp_std[idx] = float(np.sqrt(np.mean(all_exp[:, idx] ** 2)))
+            exp_std = np.maximum(exp_std, exp_std_floor)
             exp_mean = exp_mean.astype(np.float32)
             exp_std = exp_std.astype(np.float32)
         else:
             exp_mean = np.zeros(d_exp, dtype=np.float32)
-            exp_std = np.ones(d_exp, dtype=np.float32)
+            exp_std = np.full(
+                d_exp, max(1.0, float(exp_std_floor)), dtype=np.float32
+            )
 
         def _safe_std(vals: list[float], floor: float = 0.1) -> float:
             arr = np.asarray([v for v in vals if np.isfinite(v)], dtype=np.float64)
@@ -177,7 +223,18 @@ class FoldScaler:
         ]
         target_std["hc_ec"] = _safe_std(hc_ec)
         target_std["exh_hc"] = _safe_std(exh_hc)
-        return cls(h_mean, d_mean, exp_mean, exp_std, target_std, clip_z)
+        return cls(
+            h_mean=h_mean,
+            d_mean=d_mean,
+            exp_mean=exp_mean,
+            exp_std=exp_std,
+            target_std=target_std,
+            explicit_names=explicit_names,
+            source_indices=source_indices,
+            clip_z=clip_z,
+            log1p_indices=log1p_indices,
+            exp_std_floor=float(exp_std_floor),
+        )
 
     def collate(
         self,
@@ -199,7 +256,19 @@ class FoldScaler:
         max_t = max(len(ch.n_judged) for ch in prepared)
         c_h = prepared[0].h_1p.shape[1]
         c_d = prepared[0].d_1p.shape[1]
-        d_exp = prepared[0].x_exp.shape[1]
+        d_exp = len(self.explicit_names)
+
+        def _has_complete_soflan(ch) -> bool:
+            slow = getattr(ch, "slow_read_log", None)
+            jump = getattr(ch, "no_rest_bpm_jump", None)
+            has_meta = getattr(
+                ch,
+                "has_soflan_meta",
+                slow is not None and jump is not None,
+            )
+            return bool(has_meta) and slow is not None and jump is not None
+
+        soflan_complete = all(_has_complete_soflan(ch) for ch in prepared)
 
         h_1p = np.zeros((bsz, max_t, c_h), dtype=np.float32)
         h_2p = np.zeros((bsz, max_t, c_h), dtype=np.float32)
@@ -215,6 +284,12 @@ class FoldScaler:
         is_rest = np.ones((bsz, max_t), dtype=bool)
         valid = np.zeros((bsz, max_t), dtype=bool)
         total_j = np.zeros((bsz,), dtype=np.float32)
+        slow_read = (
+            np.zeros((bsz, max_t), dtype=np.float32) if soflan_complete else None
+        )
+        no_rest_jump = (
+            np.zeros((bsz, max_t), dtype=np.float32) if soflan_complete else None
+        )
 
         for i, ch in enumerate(prepared):
             t = len(ch.n_judged)
@@ -228,7 +303,10 @@ class FoldScaler:
                 d_2p[i, :t][m2] = ch.d_2p[m2] - self.d_mean
             has_1p[i, :t] = m1
             has_2p[i, :t] = m2
-            z_e = np.clip((ch.x_exp - self.exp_mean) / self.exp_std, -self.clip_z, self.clip_z)
+            raw_e = self._transform_exp(
+                ch.x_exp[:, self.source_indices], self.log1p_indices
+            )
+            z_e = np.clip((raw_e - self.exp_mean) / self.exp_std, -self.clip_z, self.clip_z).astype(np.float32)
             z_e[ch.is_rest] = 0.0
             x_exp[i, :t] = z_e
             seg_idx[i, :t] = ch.subunit_segment_idx
@@ -238,6 +316,14 @@ class FoldScaler:
             is_rest[i, :t] = ch.is_rest
             valid[i, :t] = True
             total_j[i] = max(float(ch.chart_total_judged), 1.0)
+            if soflan_complete:
+                assert slow_read is not None and no_rest_jump is not None
+                sr = np.asarray(ch.slow_read_log, dtype=np.float32).copy()
+                nrj = np.asarray(ch.no_rest_bpm_jump, dtype=np.float32).copy()
+                sr[ch.is_rest] = 0.0
+                nrj[ch.is_rest] = 0.0
+                slow_read[i, :t] = sr
+                no_rest_jump[i, :t] = nrj
 
         meta = GaugeMetaBatch(
             n_judged=torch.as_tensor(n_judged, device=device),
@@ -246,6 +332,16 @@ class FoldScaler:
             is_rest=torch.as_tensor(is_rest, device=device),
             valid=torch.as_tensor(valid, device=device),
             chart_total_judged=torch.as_tensor(total_j, device=device),
+            slow_read_log=(
+                torch.as_tensor(slow_read, device=device)
+                if slow_read is not None
+                else None
+            ),
+            no_rest_bpm_jump=(
+                torch.as_tensor(no_rest_jump, device=device)
+                if no_rest_jump is not None
+                else None
+            ),
         )
         batch = SubUnitFeatureBatch(
             h_1p=torch.as_tensor(h_1p, device=device),
@@ -370,7 +466,7 @@ class SegmentLocalDifficultyScorer(nn.Module):
         *,
         c_hand: int = 128,
         c_dp: int = 384,
-        d_exp: int = 40,
+        d_exp: int,
         bottleneck_dim: int = 32,
         hidden_dim: int = 64,
         dropout: float = 0.20,
@@ -427,6 +523,8 @@ class SegmentLocalDifficultyScorer(nn.Module):
         return u * has_ev.to(dtype=u.dtype).unsqueeze(-1)
 
     def forward(self, batch: SubUnitFeatureBatch) -> Tensor:
+        if batch.x_exp.shape[1] == 0:
+            return batch.x_exp.new_zeros((batch.x_exp.shape[0], 0))
         x_exp = batch.x_exp
         if self.input_mode == "mirror_invariant":
             x_exp = _symmetrize_explicit(
@@ -510,21 +608,36 @@ class AnalyticalPoolingBaseline(nn.Module):
     ) -> tuple[Tensor, GaugeSimOutput]:
         d_t = self.scorer(batch)
         meta = batch.meta
-        active = meta.valid & (~meta.is_rest)
-        nj = torch.where(active, meta.n_judged, torch.zeros_like(d_t))
+        update_mask = gauge_update_mask(meta)
+        has_gauge_updates = update_mask.any(dim=1)
+        if batch.x_exp.shape[1] == 0:
+            feats = d_t.new_zeros((d_t.shape[0], 10))
+            pred = {g: self.heads[g](feats).squeeze(-1) for g in GAUGE_NAMES}
+            s_star = {"ec": pred["ec"], "nc": pred["zasa"], "hc": pred["hc"], "exh": pred["exh"]}
+            out = GaugeSimOutput(
+                d_eff=d_t,
+                fatigue=torch.zeros_like(d_t),
+                s_star=s_star,
+                pred=pred,
+                has_gauge_updates=has_gauge_updates,
+                trajectories=None,
+            )
+            return d_t, out
+
+        nj = torch.where(update_mask, meta.n_judged, torch.zeros_like(d_t))
         total_nj = nj.sum(dim=1).clamp(min=1.0)
         w = nj / total_nj[:, None]
 
         # Global mean and multi-temperature LogSumExp peaks.
         mean_all = (w * d_t).sum(dim=1)
-        d_mask = torch.where(active, d_t, torch.full_like(d_t, -1e4))
+        d_mask = torch.where(update_mask, d_t, torch.full_like(d_t, -1e4))
         lse_05 = 0.5 * torch.logsumexp(d_mask / 0.5, dim=1)
         lse_15 = 1.5 * torch.logsumexp(d_mask / 1.5, dim=1)
         lse_40 = 4.0 * torch.logsumexp(d_mask / 4.0, dim=1)
 
         # Tail (last 25% of judged notes) mean vs. early/mid (first 75%) peak.
         cum_frac = torch.cumsum(nj, dim=1) / total_nj[:, None]
-        tail_mask = active & (cum_frac > 0.75)
+        tail_mask = update_mask & (cum_frac > 0.75)
         tail_nj = torch.where(tail_mask, nj, torch.zeros_like(nj))
         tail_has = tail_nj.sum(dim=1) > 0.5
         tail_mean = torch.where(
@@ -532,13 +645,13 @@ class AnalyticalPoolingBaseline(nn.Module):
             (tail_nj * d_t).sum(dim=1) / tail_nj.sum(dim=1).clamp(min=1.0),
             mean_all,
         )
-        early_mask = active & (cum_frac <= 0.75)
+        early_mask = update_mask & (cum_frac <= 0.75)
         early_has = early_mask.any(dim=1)
         d_early = torch.where(early_mask, d_t, torch.full_like(d_t, -1e4))
         early_peak = torch.where(early_has, 1.0 * torch.logsumexp(d_early, dim=1), lse_15)
 
         # HCN exposure summaries and total note count.
-        hcn = torch.where(active, meta.hcn_lane_s, torch.zeros_like(d_t))
+        hcn = torch.where(update_mask, meta.hcn_lane_s, torch.zeros_like(d_t))
         hcn_sum = hcn.sum(dim=1)
         hcn_log = torch.log1p(hcn_sum)
         hcn_weighted_d = (hcn * d_t).sum(dim=1) / hcn_sum.clamp(min=1.0)
@@ -549,6 +662,7 @@ class AnalyticalPoolingBaseline(nn.Module):
             (mean_all, lse_05, lse_15, lse_40, tail_mean, early_peak, hcn_log, hcn_weighted_d, total_log, std_d),
             dim=1,
         )
+        feats = torch.where(has_gauge_updates[:, None], feats, torch.zeros_like(feats))
         pred = {g: self.heads[g](feats).squeeze(-1) for g in GAUGE_NAMES}
         s_star = {"ec": pred["ec"], "nc": pred["zasa"], "hc": pred["hc"], "exh": pred["exh"]}
         out = GaugeSimOutput(
@@ -556,6 +670,7 @@ class AnalyticalPoolingBaseline(nn.Module):
             fatigue=torch.zeros_like(d_t),
             s_star=s_star,
             pred=pred,
+            has_gauge_updates=has_gauge_updates,
             trajectories=None,
         )
         return d_t, out
@@ -614,6 +729,7 @@ def multi_gauge_loss(
     target_std: dict[str, float],
     *,
     cal_reg: Tensor | None = None,
+    has_gauge_updates: Tensor | None = None,
     gauge_weights: dict[str, float] = DEFAULT_GAUGE_WEIGHTS,
     huber_delta: float = 0.5,
     lambda_gap: float = 0.25,
@@ -624,8 +740,12 @@ def multi_gauge_loss(
     loss_reg = torch.zeros((), device=device)
     parts: dict[str, float] = {}
 
+    effective_masks = masks
+    if has_gauge_updates is not None:
+        effective_masks = {g: masks[g] & has_gauge_updates for g in GAUGE_NAMES}
+
     for g in GAUGE_NAMES:
-        m = masks[g]
+        m = effective_masks[g]
         if not bool(m.any()):
             parts[f"loss_{g}"] = 0.0
             continue
@@ -637,7 +757,7 @@ def multi_gauge_loss(
 
     loss_gap = torch.zeros((), device=device)
     for g_hi, g_lo, key in (("hc", "ec", "hc_ec"), ("exh", "hc", "exh_hc")):
-        m = masks[g_hi] & masks[g_lo]
+        m = effective_masks[g_hi] & effective_masks[g_lo]
         if bool(m.any()):
             std = max(float(target_std[key]), 1e-3)
             gap_err = ((pred[g_hi][m] - pred[g_lo][m]) - (targets[g_hi][m] - targets[g_lo][m])) / std

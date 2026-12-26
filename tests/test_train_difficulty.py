@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 import numpy as np
 
+from iidx_dp.difficulty_schema import get_variant_spec
 from iidx_dp.difficulty_features import EXPLICIT_DIFF_DIM, ChartDifficultyCache
 from iidx_dp.train_difficulty import (
+    build_variant_model,
     compute_metrics,
     make_song_group_folds,
     run_cv_experiment,
     spearman_corr,
+    validate_variant_inputs,
 )
 
 
@@ -128,6 +132,74 @@ class TestTrainDifficulty(unittest.TestCase):
             )
             self.assertTrue(np.isfinite(res["cv_mean"]["hc_mae"]), f"{variant} non-finite CV MAE")
             self.assertTrue(np.isfinite(res["val_ensemble_metrics"]["hc_mae"]), f"{variant} non-finite val MAE")
+
+    def test_s4_rejects_absent_metadata_but_accepts_zeros(self) -> None:
+        spec = get_variant_spec("S4")
+        base = _dummy_cache_chart(0, "g0")
+        bad_cases = (
+            replace(
+                base,
+                has_soflan_meta=False,
+                slow_read_log=None,
+                no_rest_bpm_jump=None,
+            ),
+            replace(
+                base,
+                has_soflan_meta=None,
+                slow_read_log=np.zeros(6, dtype=np.float32),
+                no_rest_bpm_jump=np.zeros(6, dtype=np.float32),
+            ),
+            replace(
+                base,
+                has_soflan_meta=True,
+                slow_read_log=None,
+                no_rest_bpm_jump=np.zeros(6, dtype=np.float32),
+            ),
+        )
+        for bad in bad_cases:
+            with self.subTest(has_soflan_meta=bad.has_soflan_meta):
+                with self.assertRaisesRegex(
+                    ValueError, "S4 requires complete soflan metadata"
+                ):
+                    validate_variant_inputs(spec, [bad])
+
+        good = _dummy_cache_chart(1, "g1")
+        validate_variant_inputs(spec, [good])
+
+        charts = [_dummy_cache_chart(i, f"g{i}") for i in range(4)]
+        bad_charts = list(charts)
+        bad_charts[0] = bad_cases[0]
+        with self.assertRaisesRegex(
+            ValueError, "S4 requires complete soflan metadata"
+        ):
+            run_cv_experiment(
+                "S4",
+                bad_charts,
+                n_folds=2,
+                seeds=(42,),
+                epochs=1,
+                batch_size=2,
+                patience=1,
+            )
+
+        res = run_cv_experiment(
+            "S4",
+            charts,
+            n_folds=2,
+            seeds=(42,),
+            epochs=1,
+            batch_size=2,
+            patience=1,
+        )
+        self.assertTrue(np.isfinite(res["cv_mean"]["hc_mae"]))
+
+    def test_a2_and_s3_model_widths_differ(self) -> None:
+        a2_model, a2_collapse = build_variant_model("A2", c_hand=16, c_dp=32)
+        s3_model, s3_collapse = build_variant_model("S3", c_hand=16, c_dp=32)
+        self.assertFalse(a2_collapse)
+        self.assertFalse(s3_collapse)
+        self.assertEqual(a2_model.scorer.exp_proj.in_features, 40)
+        self.assertEqual(s3_model.scorer.exp_proj.in_features, 54)
 
     def test_edge_cases_group_count_missing_gauge_and_a1_export(self) -> None:
         # Fewer distinct song groups than n_folds must raise ValueError.
