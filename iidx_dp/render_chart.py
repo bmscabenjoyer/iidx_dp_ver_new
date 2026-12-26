@@ -1,6 +1,7 @@
-"""Pure-stdlib SVG visual chart strip renderer and blind A/B HTML judge generator.
+"""Pure-stdlib SVG visual chart strip renderers.
 
-Renders 4-bar DP passages in familiar bottom-to-top IIDX scrolling layout:
+Renders 4-bar DP passages in familiar bottom-to-top IIDX scrolling layout, both
+on a beat axis and on a physical-time (`ms`) axis:
   Left:  1P [S | 1 2 3 4 5 6 7]
   Right: 2P [1 2 3 4 5 6 7 | S]
 
@@ -11,9 +12,6 @@ showing bar/beat gridlines, active-at-start holds, and BPM markers.
 from __future__ import annotations
 
 import html
-import json
-from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 
@@ -26,6 +24,7 @@ from iidx_dp.corpus import (
     RAW_DP_LANES,
     TAP,
     ChartEvents,
+    time_at_beat,
 )
 from iidx_dp.beat_time import resolve_beat_boundary
 
@@ -269,212 +268,192 @@ def render_passage_svg(
     return "\n".join(parts)
 
 
-@dataclass(frozen=True)
-class BlindABItem:
-    """One blind A/B comparison: query passage + candidate from system A vs system B."""
-
-    item_id: str
-    query_svg: str
-    cand_a_svg: str
-    cand_b_svg: str
-    query_meta: dict
-    cand_a_meta: dict
-    cand_b_meta: dict
-
-
-def write_blind_ab_packet(
-    items: list[BlindABItem],
+def render_passage_ms_svg(
+    ev: ChartEvents,
+    start_ms: float,
+    end_ms: float,
     *,
-    system_a_name: str,
-    system_b_name: str,
-    out_dir: str | Path,
-    seed: int = 42,
-) -> tuple[Path, Path]:
-    """Write a self-contained blind A/B HTML judging sheet and separate answer key JSON."""
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(seed)
+    start_beat: float | None = None,
+    end_beat: float | None = None,
+    mirror: bool = False,
+    px_per_sec: float = 72.0,
+    title: str = "",
+    blind: bool = False,
+) -> str:
+    """Render `[start_ms, end_ms)` on a physical-time (ms) vertical axis (`px_per_sec`).
 
-    key_records: list[dict] = []
-    cards_html: list[str] = []
+    When `blind=True`, no title, chart ID, or system metadata is emitted at all.
+    """
+    if end_ms <= start_ms:
+        raise ValueError("end_ms must be > start_ms")
 
-    for idx, item in enumerate(items):
-        swap = bool(rng.integers(0, 2))
-        left_svg = item.cand_b_svg if swap else item.cand_a_svg
-        right_svg = item.cand_a_svg if swap else item.cand_b_svg
-        left_sys = system_b_name if swap else system_a_name
-        right_sys = system_a_name if swap else system_b_name
-        public_id = f"item_{idx + 1:03d}"
-        key_records.append(
-            {
-                "item_id": item.item_id,
-                "public_item_id": public_id,
-                "left_system": left_sys,
-                "right_system": right_sys,
-                "query_meta": item.query_meta,
-                "left_meta": item.cand_b_meta if swap else item.cand_a_meta,
-                "right_meta": item.cand_a_meta if swap else item.cand_b_meta,
-            }
-        )
-        cards_html.append(
-            f"""
-            <section class="card" data-item="{public_id}">
-              <h3>Item {idx + 1}: {public_id}</h3>
-              <div class="row">
-                <div class="col"><div class="lbl">Query</div>{item.query_svg}</div>
-                <div class="col"><div class="lbl">Candidate Left</div>{left_svg}</div>
-                <div class="col"><div class="lbl">Candidate Right</div>{right_svg}</div>
-              </div>
-              <div class="vote">
-                <label><input type="radio" name="v_{idx}" value="left"> Left feels closer</label>
-                <label><input type="radio" name="v_{idx}" value="right"> Right feels closer</label>
-                <label><input type="radio" name="v_{idx}" value="tie"> Tie / Both similar</label>
-                <label><input type="radio" name="v_{idx}" value="neither"> Neither</label>
-              </div>
-            </section>
-            """
-        )
+    dur_ms = end_ms - start_ms
+    dur_sec = dur_ms / 1000.0
+    pad_top = 30.0
+    pad_bottom = 22.0
+    pad_x = 28.0
+    body_h = max(96.0, dur_sec * px_per_sec)
+    total_h = pad_top + body_h + pad_bottom
+    last_x, last_w = _lane_x_and_width(15, pad_x=pad_x)
+    right_edge = last_x + last_w
+    total_w = right_edge + 24.0
 
-    html_doc = f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>IIDX DP Blind A/B Similarity Judging</title>
-  <style>
-    body {{ font-family: system-ui, sans-serif; background: #020617; color: #e2e8f0; margin: 20px; }}
-    .card {{ background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 20px; }}
-    .row {{ display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }}
-    .col {{ display: flex; flex-direction: column; gap: 6px; }}
-    .lbl {{ font-weight: 600; color: #94a3b8; font-size: 13px; }}
-    .vote {{ margin-top: 12px; display: flex; gap: 18px; flex-wrap: wrap; }}
-    button {{ background: #2563eb; color: #fff; border: none; padding: 10px 16px; border-radius: 6px; cursor: pointer; }}
-  </style>
-</head>
-<body>
-  <h2>IIDX DP Blind A/B Passage Similarity ({len(items)} items)</h2>
-  <p>Legend: White/Blue = keys, Red = scratch, Amber = CN, Magenta = HCN, Crimson = BSS, Rose = MSS.</p>
-  {"".join(cards_html)}
-  <button onclick="exportVotes()">Export Judgments (JSONL)</button>
-  <script>
-    function exportVotes() {{
-      const rows = [];
-      document.querySelectorAll('.card').forEach((card, idx) => {{
-        const checked = card.querySelector('input[type=radio]:checked');
-        rows.push(JSON.stringify({{item_id: card.dataset.item, choice: checked ? checked.value : null}}));
-      }});
-      const blob = new Blob([rows.join('\\n') + '\\n'], {{type: 'application/json'}});
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'blind_ab_votes.jsonl';
-      a.click();
-    }}
-  </script>
-</body>
-</html>
-"""
+    def ms_to_y(t_ms: float) -> float:
+        frac = (t_ms - start_ms) / dur_ms
+        return pad_top + body_h * (1.0 - frac)
 
-    html_path = out_path / "blind_ab_judge.html"
-    key_path = out_path / "blind_ab_answer_key.json"
-    html_path.write_text(html_doc, encoding="utf-8")
-    key_path.write_text(
-        json.dumps({"seed": seed, "system_a": system_a_name, "system_b": system_b_name, "items": key_records}, indent=2),
-        encoding="utf-8",
-    )
-    return html_path, key_path
-
-
-def build_blind_ab_packet_from_rankings(
-    corpus,
-    query_specs,
-    cand_a_specs,
-    cand_b_specs,
-    *,
-    system_a_name: str,
-    system_b_name: str,
-    out_dir: str | Path,
-    seed: int = 42,
-) -> tuple[Path, Path]:
-    """Render ranked passages blindly and write a blind A/B judging packet."""
-    if not (len(query_specs) == len(cand_a_specs) == len(cand_b_specs)):
-        raise ValueError("query_specs, cand_a_specs, and cand_b_specs must have equal lengths")
-
-    def render_spec(spec, event_cache: dict[int, ChartEvents]) -> str:
-        chart_idx = int(spec.chart_idx)
-        if chart_idx not in event_cache:
-            event_cache[chart_idx] = corpus.events(chart_idx)
-        # Always render blind: chart titles and other identifying metadata must not leak.
-        return render_passage_svg(
-            event_cache[chart_idx],
-            spec.start_beat,
-            spec.end_beat,
-            title="",
-            blind=True,
-        )
-
-    def meta(spec) -> dict:
-        return {
-            "chart_id": spec.chart_id,
-            "chart_idx": int(spec.chart_idx),
-            "source": spec.source,
-            "start_beat": float(spec.start_beat),
-            "end_beat": float(spec.end_beat),
-        }
-
-    event_cache: dict[int, ChartEvents] = {}
-    items: list[BlindABItem] = []
-    for i, (q, a, b) in enumerate(zip(query_specs, cand_a_specs, cand_b_specs)):
-        items.append(
-            BlindABItem(
-                item_id=f"{q.chart_id}:{q.start_beat:g}-{q.end_beat:g}:{i}",
-                query_svg=render_spec(q, event_cache),
-                cand_a_svg=render_spec(a, event_cache),
-                cand_b_svg=render_spec(b, event_cache),
-                query_meta=meta(q),
-                cand_a_meta=meta(a),
-                cand_b_meta=meta(b),
-            )
-        )
-    return write_blind_ab_packet(
-        items,
-        system_a_name=system_a_name,
-        system_b_name=system_b_name,
-        out_dir=out_dir,
-        seed=seed,
-    )
-
-
-def score_blind_ab_votes(votes_jsonl_path: str | Path, answer_key_path: str | Path) -> dict[str, int]:
-    """Aggregate blind A/B vote JSONL into system A/B win counts and ties."""
-    key_data = json.loads(Path(answer_key_path).read_text(encoding="utf-8"))
-    votes: dict[str, str | None] = {}
-    votes_path = Path(votes_jsonl_path)
-    if votes_path.exists():
-        for line in votes_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            item_key = row.get("public_item_id", row.get("item_id"))
-            if item_key is not None:
-                votes[str(item_key)] = row.get("choice")
-
-    summary = {"wins_a": 0, "wins_b": 0, "ties": 0, "neither": 0, "unanswered": 0}
-    for record in key_data.get("items", []):
-        item_key = str(record.get("public_item_id", record.get("item_id")))
-        choice = votes.get(item_key)
-        if choice == "left":
-            if record.get("left_system") == key_data.get("system_a"):
-                summary["wins_a"] += 1
-            else:
-                summary["wins_b"] += 1
-        elif choice == "right":
-            if record.get("right_system") == key_data.get("system_a"):
-                summary["wins_a"] += 1
-            else:
-                summary["wins_b"] += 1
-        elif choice == "tie":
-            summary["ties"] += 1
-        elif choice == "neither":
-            summary["neither"] += 1
+    # Determine active BPM(s) and bar grid lines inside [start_ms, end_ms).
+    if start_beat is None or end_beat is None:
+        if len(ev):
+            lo_b = int(np.searchsorted(ev.times_ms, start_ms, side="left"))
+            hi_b = int(np.searchsorted(ev.times_ms, end_ms, side="right")) - 1
+            start_beat = float(ev.beats[min(lo_b, len(ev) - 1)]) if lo_b < len(ev) else float(ev.beats[-1])
+            end_idx = min(max(lo_b, hi_b), len(ev) - 1) if hi_b >= 0 else -1
+            end_beat = float(ev.beats[end_idx]) if end_idx >= 0 else start_beat + 4.0
         else:
-            summary["unanswered"] += 1
-    return summary
+            start_beat = 0.0
+            end_beat = 4.0
+        if end_beat <= start_beat:
+            end_beat = start_beat + 4.0
+
+    bpm_in_win: list[tuple[float, float]] = []
+    cur_bpm = float(ev.bpm_values[0])
+    for sb, sv in zip(ev.bpm_beats.tolist(), ev.bpm_values.tolist()):
+        t_b = time_at_beat(ev, float(sb))
+        if t_b <= start_ms + 1e-6:
+            cur_bpm = float(sv)
+        elif t_b < end_ms - 1e-6:
+            bpm_in_win.append((t_b, float(sv)))
+    bpm_seq = [cur_bpm]
+    for _, sv in bpm_in_win:
+        if sv != bpm_seq[-1]:
+            bpm_seq.append(sv)
+    bpm_lbl = "BPM " + "→".join(_format_bpm(v) for v in bpm_seq)
+    header = f"{bpm_lbl} | {dur_sec:.2f}s" + (" | MIRROR" if mirror else "")
+    if title and not blind:
+        header = f"{title} | {header}"
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.0f}" height="{total_h:.0f}" '
+        f'viewBox="0 0 {total_w:.0f} {total_h:.0f}" data-mirrored="{str(bool(mirror)).lower()}" '
+        f'style="background:#0f172a;border-radius:6px;font-family:monospace">',
+        f'<text x="8" y="18" fill="#e2e8f0" font-size="10.5" font-weight="bold">{html.escape(header)}</text>',
+    ]
+
+    for col in range(RAW_DP_LANES):
+        lx, lw = _lane_x_and_width(col, pad_x=pad_x)
+        bg = "#1e1b2e" if col in (0, 15) else ("#1e293b" if _lane_kind(col) == "white" else "#162032")
+        parts.append(
+            f'<rect x="{lx:.1f}" y="{pad_top:.1f}" width="{lw:.1f}" height="{body_h:.1f}" '
+            f'fill="{bg}" stroke="#334155" stroke-width="0.5"/>'
+        )
+        lbl = "S" if col in (0, 15) else str(col if col <= 7 else col - 7)
+        parts.append(
+            f'<text x="{lx + lw / 2:.1f}" y="{total_h - 6:.1f}" fill="#94a3b8" '
+            f'font-size="8.5" text-anchor="middle">{lbl}</text>'
+        )
+
+    p1_left, _ = _lane_x_and_width(0, pad_x=pad_x)
+    first_b = int(np.floor(start_beat))
+    last_b = int(np.ceil(end_beat))
+    for b in range(first_b, last_b + 1):
+        t_b = time_at_beat(ev, float(b))
+        if t_b < start_ms - 1.0 or t_b > end_ms + 1.0:
+            continue
+        y = ms_to_y(min(max(t_b, start_ms), end_ms))
+        is_bar = (b % 4) == 0
+        stroke = "#94a3b8" if is_bar else "#334155"
+        sw = "1.3" if is_bar else "0.6"
+        parts.append(f'<line x1="{p1_left:.1f}" y1="{y:.1f}" x2="{right_edge:.1f}" y2="{y:.1f}" stroke="{stroke}" stroke-width="{sw}"/>')
+        if is_bar:
+            parts.append(f'<text x="4" y="{y + 3:.1f}" fill="#94a3b8" font-size="8.5">{b // 4}</text>')
+
+    # 1-second physical time ticks on the right.
+    for sec in range(0, int(dur_sec) + 1):
+        y = ms_to_y(start_ms + sec * 1000.0)
+        parts.append(f'<line x1="{right_edge:.1f}" y1="{y:.1f}" x2="{right_edge + 3.5:.1f}" y2="{y:.1f}" stroke="#64748b" stroke-width="0.9"/>')
+        parts.append(f'<text x="{right_edge + 5:.1f}" y="{y + 3:.1f}" fill="#64748b" font-size="8">{sec}s</text>')
+
+    for t_b, sv in bpm_in_win:
+        y = ms_to_y(t_b)
+        parts.append(
+            f'<line x1="{p1_left:.1f}" y1="{y:.1f}" x2="{right_edge:.1f}" y2="{y:.1f}" '
+            f'stroke="#22c55e" stroke-width="1.2" stroke-dasharray="3,2"/>'
+        )
+        parts.append(
+            f'<text x="{right_edge - 2:.1f}" y="{y - 2:.1f}" fill="#4ade80" font-size="8" '
+            f'text-anchor="end">{_format_bpm(sv)}</text>'
+        )
+
+    lo = int(np.searchsorted(ev.times_ms, start_ms, side="left")) if len(ev) else 0
+    hi = int(np.searchsorted(ev.times_ms, end_ms, side="left")) if len(ev) else 0
+    init_holds = _active_holds_at_start(ev, start_ms)
+    note_h = 4.0
+
+    for raw_col in range(RAW_DP_LANES):
+        draw_col = (15 - raw_col) if mirror else raw_col
+        lx, lw = _lane_x_and_width(draw_col, pad_x=pad_x)
+        holding, open_kind = init_holds[raw_col]
+        open_ms = start_ms
+
+        rows = (
+            np.flatnonzero(ev.lanes[lo:hi, raw_col] & (TAP | HOLD_START | HOLD_END)) + lo
+            if hi > lo
+            else np.empty(0, dtype=np.int64)
+        )
+        for r in rows.tolist():
+            val = int(ev.lanes[r, raw_col])
+            t = float(ev.times_ms[r])
+            y = ms_to_y(t)
+
+            if (val & int(HOLD_END)) and holding:
+                y0 = ms_to_y(open_ms)
+                top_y = min(y, y0)
+                h = max(2.0, abs(y0 - y))
+                fill = _HOLD_BODY_FILL[open_kind]
+                parts.append(
+                    f'<rect x="{lx + 2.5:.1f}" y="{top_y:.1f}" width="{lw - 5.0:.1f}" height="{h:.1f}" '
+                    f'fill="{fill}" fill-opacity="0.65"/>'
+                )
+                parts.append(
+                    f'<rect x="{lx + 1.0:.1f}" y="{y - note_h / 2:.1f}" width="{lw - 2.0:.1f}" '
+                    f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.5"/>'
+                )
+                holding = False
+
+            if val & int(HOLD_START):
+                open_kind = (val & int(HOLD_KIND_MASK)) >> HOLD_KIND_SHIFT
+                open_ms = t
+                holding = True
+                fill = _HOLD_BODY_FILL[open_kind]
+                parts.append(
+                    f'<rect x="{lx + 1.0:.1f}" y="{y - note_h / 2:.1f}" width="{lw - 2.0:.1f}" '
+                    f'height="{note_h:.1f}" fill="{fill}" stroke="#ffffff" stroke-width="0.5"/>'
+                )
+
+            if val & int(TAP):
+                fill = _NOTE_FILL[_lane_kind(draw_col)]
+                parts.append(
+                    f'<rect x="{lx + 1.0:.1f}" y="{y - note_h / 2:.1f}" width="{lw - 2.0:.1f}" '
+                    f'height="{note_h:.1f}" fill="{fill}" stroke="#0f172a" stroke-width="0.5"/>'
+                )
+
+            if (val & int(HOLD_END)) and (val & int(HOLD_START)):
+                parts.append(
+                    f'<line x1="{lx:.1f}" y1="{y:.1f}" x2="{lx + lw:.1f}" y2="{y:.1f}" '
+                    f'stroke="#22d3ee" stroke-width="2.0"/>'
+                )
+
+        if holding:
+            y0 = ms_to_y(open_ms)
+            y1 = ms_to_y(end_ms)
+            top_y = min(y0, y1)
+            h = max(2.0, abs(y0 - y1))
+            fill = _HOLD_BODY_FILL[open_kind]
+            parts.append(
+                f'<rect x="{lx + 2.5:.1f}" y="{top_y:.1f}" width="{lw - 5.0:.1f}" height="{h:.1f}" '
+                f'fill="{fill}" fill-opacity="0.65"/>'
+            )
+
+    parts.append("</svg>")
+    return "\n".join(parts)
