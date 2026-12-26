@@ -39,6 +39,7 @@ from iidx_dp.descriptors import (
     hand_and_two_hand_descriptors,
     l2_normalize,
 )
+from iidx_dp.retrieval_metrics import best_positive_rank
 from iidx_dp.time_grid import (
     FRAME_MS,
     PASSAGE_BARS,
@@ -808,17 +809,14 @@ def _score_same_chart_retrieval_rows(
                 continue
 
             row_sims = sim_block[offset]
-            best_pos = float(row_sims[pos_mask].max())
-            # Exact 1-indexed rank of best positive (conservative tie handling: >= counts ahead).
-            n_neg_ahead = int((row_sims[neg_mask] >= best_pos).sum())
-            first_pos = 1 + n_neg_ahead
+            first_pos = best_positive_rank(row_sims, pos_mask, neg_mask)
             r1_hits += int(first_pos == 1)
             r5_hits += int(first_pos <= 5)
             rr_sum += 1.0 / first_pos
 
             neg_all_mask = tempo_ok & (~same_chart)
-            n_neg_all_ahead = int((row_sims[neg_all_mask] >= best_pos).sum())
-            rr_all_sum += 1.0 / (1 + n_neg_all_ahead)
+            rank_all = best_positive_rank(row_sims, pos_mask, neg_all_mask)
+            rr_all_sum += 1.0 / rank_all
             if (tempo_ok & same_song & (~same_chart)).any():
                 n_with_sibling += 1
             n_queries += 1

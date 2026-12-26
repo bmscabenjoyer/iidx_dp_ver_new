@@ -14,8 +14,9 @@ import torch
 from iidx_dp.corpus import HOLD_ACTIVE, HOLD_END, HOLD_START, TAP, Corpus
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import DEFAULT_DP_WEIGHTS, factorized_dp_similarity
-from iidx_dp.eval_dp_retrieval import _passages, _rank, _ranks, _report, main
+from iidx_dp.eval_dp_retrieval import _passages, _ranks, _report, main
 from iidx_dp.hand_model import HandModel
+from iidx_dp.retrieval_metrics import best_positive_rank
 from tests.test_corpus import _make_row, _write_synthetic_corpus
 
 
@@ -150,7 +151,7 @@ class TestDPRetrieval(unittest.TestCase):
             self.assertEqual(metrics["all"]["recall@1"], 0.0)
         scores = np.array([0, 2, 3, 2, 1])
         positive = np.arange(len(scores)) < 2
-        self.assertEqual(_rank(scores, positive, ~positive), 2.5)
+        self.assertEqual(best_positive_rank(scores, positive, ~positive), 2.5)
 
     def test_method_weights_match_readout(self):
         _, meta, _ = _passages(self.corpus, 2, 16)

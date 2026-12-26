@@ -18,6 +18,7 @@ from iidx_dp.eval_retrieval import (
     iter_split_passage_batches,
     weighted_cosine_matrix,
 )
+from iidx_dp.retrieval_metrics import best_positive_rank
 from iidx_dp.time_grid import PassageSpec, TimeGridSample
 
 
@@ -158,19 +159,53 @@ class TestEvalRetrieval(unittest.TestCase):
             dtype=np.float32,
         )
         # Only passages 0 and 2 have a non-overlapping same-chart positive (each other, sim=0.8).
-        # For query 0: B1 ties at 0.8 -> conservative rank=2 (excluding sibling A2); with A2 -> rank=3.
-        # For query 2: sim(2,0)=0.8, sim(2,B1)=0.28 < 0.8 -> rank=1 (excluding sibling A2);
-        #   sim(2,A2)=0.8766 > 0.8 -> with A2 -> rank=2.
+        # For query 0: B1 ties at 0.8 -> average rank=1.5 (excluding sibling A2);
+        #   with A2 (sim=0.99 > 0.8) -> rank=2.5.
+        # For query 2: sim(2,0)=0.8, sim(2,B1)=0.28 < 0.8 -> rank=1.0 (excluding sibling A2);
+        #   sim(2,A2)=0.8766 > 0.8 -> with A2 -> rank=2.0.
         # Average over 2 queries:
-        #   recall@1 = 0.5, recall@5 = 1.0, mrr = (0.5 + 1.0)/2 = 0.75,
-        #   mrr_incl_siblings = (1/3 + 1/2)/2 = 0.4167, n_queries_with_sibling = 2.
+        #   recall@1 = 0.5, recall@5 = 1.0, mrr = (1/1.5 + 1.0)/2 = 0.8333,
+        #   mrr_incl_siblings = (1/2.5 + 1/2.0)/2 = 0.45, n_queries_with_sibling = 2.
         m = _tempo_controlled_same_chart_metrics(specs, bpms, {"local_cnn": vecs}, {"local_cnn": 1.0})
         self.assertEqual(m["n_queries"], 2)
         self.assertEqual(m["n_queries_with_sibling"], 2)
         self.assertAlmostEqual(m["recall@1"], 0.5, places=4)
         self.assertAlmostEqual(m["recall@5"], 1.0, places=4)
-        self.assertAlmostEqual(m["mrr"], 0.75, places=4)
-        self.assertAlmostEqual(m["mrr_incl_siblings"], 0.4167, places=4)
+        self.assertAlmostEqual(m["mrr"], (1.0 / 1.5 + 1.0) / 2.0, places=4)
+        self.assertAlmostEqual(m["mrr_incl_siblings"], (1.0 / 2.5 + 1.0 / 2.0) / 2.0, places=4)
+
+        # Shared ranking helper: average tie formula, disjoint and empty-mask behavior.
+        self.assertEqual(
+            best_positive_rank(np.array([0, 2, 3, 2, 1]), np.array([True, True, False, False, False]), np.array([False, False, True, True, True])),
+            2.5,
+        )
+        with self.assertRaises(ValueError):
+            best_positive_rank(
+                np.array([1.0]), np.array([True]), np.array([True])
+            )
+        self.assertTrue(
+            np.isnan(
+                best_positive_rank(
+                    np.array([1.0]), np.array([True]), np.array([False])
+                )
+            )
+        )
+        self.assertTrue(
+            np.isnan(
+                best_positive_rank(
+                    np.array([1.0]), np.array([False]), np.array([True])
+                )
+            )
+        )
+        # float32 exact tie: 1.0 and the same float32 value compare equal.
+        self.assertEqual(
+            best_positive_rank(
+                np.array([0.0, 1.0, 1.0, 2.0], dtype=np.float32),
+                np.array([False, False, True, False]),
+                np.array([True, True, False, True]),
+            ),
+            2.5,
+        )
 
         # Missing positive-weight axis must raise ValueError instead of silently renormalizing.
         with self.assertRaises(ValueError):

@@ -20,6 +20,7 @@ from iidx_dp.dp_readout import (
 from iidx_dp.hand_masking import TapConflictError, TiedTimestampError
 from iidx_dp.hand_model import HandModel
 from iidx_dp.hand_readout import _l2_normalize
+from iidx_dp.retrieval_metrics import best_positive_rank
 from iidx_dp.time_grid import extract_bar_passages
 
 WEIGHTS = {
@@ -84,13 +85,6 @@ def _encode(model, calibrator, inputs):
     return axes
 
 
-def _rank(scores, positive, negative):
-    """Rank the best positive against negatives, counting tied negatives halfway."""
-    best = scores[positive].max()
-    rivals = scores[negative]
-    return 1 + np.count_nonzero(rivals > best) + 0.5 * np.count_nonzero(rivals == best)
-
-
 def _ranks(meta, axes):
     """Return (passages, methods) ranks with NaN for ineligible queries."""
     ranks = np.full((len(meta), len(METHODS)), np.nan)
@@ -114,7 +108,7 @@ def _ranks(meta, axes):
                 continue
             for column, weights in enumerate(WEIGHTS.values()):
                 scores = sum(w * cosines[key][j] for key, w in weights.items())
-                ranks[i, column] = _rank(scores.astype(np.float32), positive, negative)
+                ranks[i, column] = best_positive_rank(scores, positive, negative)
     return ranks
 
 
