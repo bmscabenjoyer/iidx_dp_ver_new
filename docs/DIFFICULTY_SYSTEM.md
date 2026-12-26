@@ -1,6 +1,6 @@
 # Segmented Common Difficulty & Per-Gauge Prediction System Design
 
-Status: **Implemented & 3-seed CV + untouched `val` verified on `exp/dp-difficulty`** (built on `exp/dp-segmentation`, `Run 9` Stage 2 `DPFusionModel` + `iidx_dp/dp_segmentation.py`). The `test` split remains strictly sealed throughout design, feature caching, cross-validation, lock-in `val` evaluation, and HTML diagnostics. See [EXPERIMENTS.md](EXPERIMENTS.md) for full 7-variant 5-fold CV and untouched `val` results.
+The current experimental baseline is **Run 12, frozen 30k H3 + DP Fusion with A2** on `exp/dp-difficulty`. This document covers the full design and ablations. See the [experiment log](EXPERIMENTS.md) for results and the [30k improvement plan](DIFFICULTY_IMPROVEMENTS.md) for the active configuration, residual analysis and proposed controls.
 
 ## 1. System Goal & Confirmed Design Decisions
 

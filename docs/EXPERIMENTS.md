@@ -463,3 +463,53 @@ similarity claim follows from these nine probes.
   - **Consistent transfer across both downstream tasks:** Under matched schema-v2 caches and unbiased `inner` CV, the 30k backbone beat 10k across every schema-v2 search slice (`+0.021–0.027` MRR), improved `train` CV across all 4 gauge MAEs and rank correlations (`EXH ρ +0.0138`, `HC ρ +0.0071`), and improved all 11 reported metrics on untouched `val` DP12 (`Ereter Avg -0.0365`, `EC -0.0634`, `HC -0.0352`, `EXH−HC -0.0470`, `HC ρ +0.0211`, `Zasa ρ +0.0172`).
   - **Remaining error modes:** Extreme rapid scratch streams (`Peaktime Booster` `val` EXH `9.42` vs. `11.56`) and abrupt soflan remain orthogonal ceilings to Stage 1/2 pretraining budget alone.
   - **Decision:** Adopt the `30k` Stage 1 + Stage 2 checkpoint family (`runs/azure_run10_dp_fusion_30k/seed{42,43,44}/named-outputs/run_dir/best.pt`) as the preferred experimental backbone for both schema-v2 search indices and DP12 difficulty caching on `exp/dp-difficulty`. Keep `exp/dp-difficulty` experimental until `main` consolidation.
+
+### Run 12 OOF audit
+
+- **2026-12-26, `exp/dp-difficulty`**. Post-hoc analysis of Run 12 DP12 train predictions only (fingerprint `22f5589bd125...`, 494 charts, 491 complete Ereter labels). No retraining or new validation evaluation.
+- **Hypothesis.** The frozen 10k and 30k seed-42 pipelines make complementary errors. Align `runs/dp12_cv_v2_{10k,30k}_a2_inner/seed{42,43,44}/A2_train_oof_details.json` by chart ID and verify identical song-group folds. Average predictions per chart and gauge before computing MAE.
+
+| A2 train OOF | Models per chart | EC | HC | EXH | Ereter mean | HC−EC | EXH−HC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 3 | 1.0775 | 0.7577 | 0.5892 | 0.8081 | 0.6796 | 0.3717 |
+| 30k | 3 | 1.0658 | 0.7589 | 0.5811 | 0.8019 | 0.7129 | 0.3758 |
+| Equal 10k + 30k | 6 | 1.0356 | 0.7331 | 0.5712 | 0.7800 | 0.6728 | 0.3664 |
+
+- Replacing only the 30k prediction for head seed 42, 43 or 44 with the corresponding 10k prediction gave three-model means of 0.7825, 0.7915 and 0.7992 respectively.
+- Paired song-group bootstrap (5,000 draws, seed 42, chart-weighted percentile 95% intervals) gave 30k minus 10k **−0.0062 [−0.0430, +0.0304]** and six-model blend minus 30k **−0.0220 [−0.0405, −0.0029]**. These intervals condition on the saved predictions and omit retraining and selection uncertainty.
+- **Decision.** Retain 30k A2. The six-model blend doubles prediction count and the replacements reuse the same OOF data. See [residual diagnostics and controlled follow-ups](DIFFICULTY_IMPROVEMENTS.md).
+
+### Run 13: Controlled Post-Run-12 Difficulty Improvement Ladder (`E1`–`E6` + Combined `E2 + E6`, `exp/dp-difficulty`)
+
+- **ID / Branch:** `exp/dp-difficulty` (sequential single-variable controls against frozen 30k `A2` per [DIFFICULTY_IMPROVEMENTS.md](DIFFICULTY_IMPROVEMENTS.md))
+- **Date:** `2026-12-26`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), IIDX DP12 `train` only (`494` charts, `491` complete Ereter labels); `val` kept untouched out of tuning; `test` strictly sealed.
+- **Protocol:** Song-grouped 5-fold CV, schema-v2 caches, `--cv-protocol inner` (`inner_folds=4`, `epochs=60`, `batch_size=64`, `patience=15`, `bisect_steps=16`), 3 training seeds (`42, 43, 44`). Primary metric: arithmetic mean of `EC`, `HC`, `EXH` MAEs in original rating units (`ereter_mean_mae`), with `Zasa` reported separately and paired song-group bootstrap 95% CIs (`5,000` draws, seed `42`, chart-weighted percentile).
+- **Results (`train` OOF only, strictly separated per experiment):**
+
+| Exp | Change vs. Run 12 30k `A2` (`0.8019`) | Models | Per-Seed Mean ± Std | OOF Ens Ereter MAE | `EC` MAE ($\rho$) | `HC` MAE ($\rho$) | `EXH` MAE ($\rho$) | `Zasa` MAE ($\rho$) | `HC−EC` / `EXH−HC` | Paired Bootstrap 95% CI | Verdict |
+| --- | --- | ---: | :---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | Run 12 `30k bb42` `A2` (`fold_seed=None`) | 3 | `0.8613 ± .0200` | `0.8019` | `1.0658` (`0.8710`) | `0.7589` (`0.8885`) | `0.5811` (`0.8639`) | `0.0862` (`0.8673`) | `0.7129` / `0.3758` | — | Baseline |
+| **E1** | Predeclared new partition (`fold_seed=20261227`): `10k` / `30k` / 3× 1-for-1 / 6m blend | 3 / 6 | `10k .8666` / `30k .9059` | `10k .8045` / `30k .8397` / **6m `.7955`** | 6m `1.0512` (`0.8732`) | `0.7461` (`0.8834`) | `0.5894` (`0.8540`) | `0.0844` (`0.8688`) | `0.6970` / `0.3704` | `6m−30k: −0.0442 [−.0639, −.0245]` (`3×` 1-for-1: `.8285/.8196/.8027`) | **Replicated** |
+| **E2 (3m)** | 3 distinct 30k backbones (`bb42/43/44`, avg over all 6 head-seed assignments) | 3 | `bb42 .8613`, `bb43 .8702`, `bb44 .8570` | **`0.7895 ± .0140`** *(vs 1-bb avg `.8106`)* | `1.0479` (`0.8811`) | `0.7462` (`0.8933`) | `0.5745` (`0.8676`) | `0.0847` (`0.8744`) | `0.6832` / `0.3695` | `4/6` beat `bb42`; all `6/6` beat all 4 $\rho$ & `HC−EC` | **Adopt** |
+| **E2 (9m)** | Full `3 × 3` 30k backbone/head grid | 9 | — | **`0.7733`** | `1.0284` (`0.8872`) | `0.7286` (`0.8990`) | `0.5630` (`0.8730`) | `0.0834` (`0.8805`) | `0.6690` / `0.3648` | **`−0.0286 [−.0487, −.0077]`** (`p=.995`) | **Adopt** |
+| **E3** | Add raw Ereter MAE loss (`lambda_raw_mae=0.25`; opt steps `233.3` vs `243.1`) | 3 | `0.8592 ± .0029` | `0.8045` | `1.0534` (`0.8708`) | `0.7608` (`0.8827`) | `0.5992` (`0.8540`) | `0.0850` (`0.8681`) | `0.7073` / `0.3735` | `+0.0025 [−.0173, +.0219]` (`p=.401`) | **Reject** |
+| **E4** | Bounded local IRT slope $\alpha_t$ (`max ±0.5`, `lambda=0.05`; opt steps `265.5`) | 3 | `0.8647 ± .0468` | `0.8091` | `1.0884` (`0.8755`) | `0.7688` (`0.8890`) | `0.5702` (`0.8705`) | `0.0864` (`0.8695`) | `0.6923` / **`0.3479`** | `+0.0072 [−.0114, +.0249]` (`p=.222`) | **Reject** |
+| **E5** | Max active sub-unit `2.5 s → 1.0 s` (`43,027 → 82,727` sub-units; `0` seg/event diff) | 3 | `0.8849 ± .0048` | `0.8374` | `1.1129` (`0.8694`) | `0.7939` (`0.8794`) | `0.6054` (`0.8566`) | `0.0894` (`0.8611`) | `0.7285` / `0.3872` | `+0.0355 [+.0043, +.0673]` (`p=.012`) | **Reject** |
+| **E6** | Cross-fitted chart-level Ridge for `no_rest_bpm_jump > 0` (`n=26`, `0` outside cohort) | 3 | **`0.8365 ± .0192`** | **`0.7733`** | `1.0327` (`0.8778`) | `0.7270` (`0.8956`) | `0.5601` (`0.8699`) | `0.0851` (`0.8680`) | `0.7128` / `0.3723` | **`−0.0287 [−.0500, −.0091]`** (`p=.999`) | **Adopt** |
+| **E2+E6 (3m)** | Combined winners at matched 3-model budget (avg over all 6 head-seed assignments) | 3 | — | **`0.7603 ± .0133`** *(range `.7405–.7770`)* | `1.0107` (`0.8881`) | `0.7159` (`0.8997`) | `0.5544` (`0.8737`) | `0.0836` (`0.8755`) | `0.6826` / `0.3660` | `6/6` beat Run 12 (`−0.0250` to `−0.0615`) | **Adopt** |
+| **E2+E6 (9m)** | Combined winners full `3 × 3` grid | 9 | — | **`0.7430`** | **`0.9891` (`0.8942`)** | **`0.6978` (`0.9051`)** | **`0.5420` (`0.8784`)** | **`0.0824` (`0.8818`)** | **`0.6675` / `0.3612`** | **`−0.0590 [−.0876, −.0306]`** (`p=1.000`) | **Adopt** |
+
+- **Diagnostics & Constraints Verified:**
+  - *E1 partition sensitivity:* On `fold_seed=20261227`, single-backbone `30k` shifted `0.8019 → 0.8397` while `10k` stayed at `0.8045` (`30k − 10k = +0.0352 [−0.0015, +0.0715]`), confirming outer partition sensitivity is large; encoder-diversity blending replicated strongly across all three 1-for-1 replacements and the 6-model blend.
+  - *E2 segmentation & provenance:* Each 30k seed (`42/43/44`) used its own checkpoint-keyed train calibrator and schema-v2 cache (`54,129` total sub-units identical; `train` segments `9,489 / 9,399 / 9,340`; pairwise internal boundary F1 `0.9269–0.9365`).
+  - *E3 tradeoff confirmed:* Raw MAE reduced under-prediction bias (`EC +0.215→+0.141`, `HC +0.224→+0.155`, `EXH +0.194→+0.157`) and improved `EC` (`−0.0124`) and cross-seed std, but regressed `EXH` (`+0.0181`) and `HC`/`EXH` $\rho$.
+  - *E4 identifiability tradeoff confirmed:* Local $\alpha_t$ cut `EXH−HC` gap MAE (`0.3758 → 0.3479`, std ratio `0.732 → 0.759`) and lifted all 4 $\rho$, but doubled cross-seed std (`±0.0200 → ±0.0468`; `s44` drifted to `0.9259`) and regressed `EC`/`HC` MAE.
+  - *E5 invariants & failure:* Verified `0` segment mismatches, `0` event boundary errors, and `0.00e+00` judged-total diff; 1.0 s sub-units degraded every gauge and even top-10% scratch streams (`EXH 0.6679 → 0.7368`) and short bursts (`0.6035 → 0.6171`).
+  - *E6 cohort isolation & additivity:* Strictly zero change outside the cohort (`max_abs_diff = 0.00e+00`, `0.0%` order violations); inside the 26-chart labeled cohort on `E2+E6 (9m)` vs `E2 (9m)`, MAE dropped `EC 1.7418 → 1.0005` (`bias +1.407 → −0.013`), `HC 1.5308 → 0.9491` (`+1.366 → −0.046`), `EXH 1.1000 → 0.7031` (`+1.031 → −0.067`), `Zasa 0.1020 → 0.0830`. Gains from `E2` and `E6` combined additively (`E2+E6(9m) − E2(9m) = −0.0304 [−0.0513, −0.0114]`, `E2+E6(9m) − E6(3h) = −0.0303 [−0.0511, −0.0091]`).
+  - *Locked `val` DP12 verification (`n = 128`, saved 45 fold checkpoints + `train`-OOF-fitted `SoflanJumpCorrector`, `0.0%` order violations, `runs/dp12_val_lockin_v2_e2_e6/val_summary_e2_e6.json`; `test` strictly sealed):*
+    - Run 12 `bb42` (15m): Ereter **`0.7230`** (`EC 0.9259`, `HC 0.6847`, `EXH 0.5585`, `Zasa 0.0746`, `HC−EC 0.5655`, `EXH−HC 0.2952`)
+    - `E6` only `bb42` (15m): **`0.6780`** (`−0.0451 [−.0864, −.0129]`, `p=.999`)
+    - `E2` only (15m 6-perm avg / 45m): **`0.7136 ± .0066`** / **`0.7092`** (`−0.0138 [−.0444, +.0158]`, `p=.820`)
+    - **`E2 + E6` (15m 6-perm avg / 45m):** **`0.6731 ± .0062`** / **`0.6685`** (**`−0.0545 [−.0998, −.0137]`**, `p=.995`; `EC 0.8513 [ρ .9411]`, `HC 0.6286 [ρ .9352]`, `EXH 0.5256 [ρ .9136]`, `Zasa 0.0727 [ρ .9165]`, `HC−EC 0.5442`, `EXH−HC 0.2888`). Inside the 10-chart `val` jump cohort, MAE dropped `EC 1.231→0.707`, `HC 1.251→0.657`, `EXH 1.039→0.594` with `0.00e+00` change on the 118 non-jump charts.
+- **Decision:** Reject `E3`, `E4`, and `E5` (removed rejected experimental hooks from core code). **Adopt `E2 + E6`** (multi-backbone 30k `seed 42/43/44` `A2` + leak-free cross-fitted no-rest BPM jump chart corrector in `iidx_dp/soflan_correction.py`, plus `--fold-seed` in `iidx_dp/train_difficulty.py`) on `exp/dp-difficulty`. Keep `test` strictly sealed.
