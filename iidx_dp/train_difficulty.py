@@ -19,17 +19,21 @@ import json
 import math
 from pathlib import Path
 import time
+from typing import Literal
 
 import numpy as np
 import torch
 from torch import nn
 
 from iidx_dp.difficulty_features import (
+    FEATURE_CACHE_SCHEMA_VERSION,
+    FEATURE_EXTRACTION_VERSION,
     ChartDifficultyCache,
     load_feature_cache,
 )
 from iidx_dp.difficulty_model import (
     AnalyticalPoolingBaseline,
+    DEFAULT_GAUGE_WEIGHTS,
     FoldScaler,
     SegmentLocalDifficultyScorer,
     SegmentedDifficultySystem,
@@ -39,8 +43,10 @@ from iidx_dp.difficulty_model import (
 from iidx_dp.difficulty_schema import (
     ALL_VARIANTS,
     EXPLICIT_DIFF_NAMES,
+    EXPLICIT_SIGNED_NAMES,
     VariantSpec,
     explicit_mirror_indices,
+    explicit_mirror_pairs,
     get_variant_spec,
 )
 from iidx_dp.gauge_sim import (
@@ -48,6 +54,9 @@ from iidx_dp.gauge_sim import (
     SIM_GAUGE_NAMES,
     DifferentiableGaugeSimulator,
 )
+
+CVProtocol = Literal["fixed", "inner", "outer_early_stop"]
+CV_PROTOCOLS: tuple[CVProtocol, ...] = ("fixed", "inner", "outer_early_stop")
 
 
 def make_song_group_folds(
@@ -258,6 +267,85 @@ def _source_explicit_names(cache_meta: dict | None) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _provenance_from_cache_meta(cache_meta: dict | None) -> dict:
+    """Extract the v2 cache provenance fields used by summaries and detailed exports."""
+    meta = cache_meta if isinstance(cache_meta, dict) else {}
+    schema_version = meta.get("schema_version")
+    extraction_version = meta.get("feature_extraction_version")
+    return {
+        "corpus_fingerprint": meta.get("corpus_fingerprint"),
+        "cache_schema_version": (
+            int(schema_version)
+            if schema_version is not None
+            else FEATURE_CACHE_SCHEMA_VERSION
+        ),
+        "feature_extraction_version": (
+            int(extraction_version)
+            if extraction_version is not None
+            else FEATURE_EXTRACTION_VERSION
+        ),
+        "checkpoint_sha256": meta.get("checkpoint_sha256"),
+        "calibrator_sha256": meta.get("calibrator_sha256"),
+        "features_sha256": meta.get("features_sha256"),
+    }
+
+
+def _sanitize_json(obj):
+    """Recursively replace non-finite floats with `None` for strict JSON writes."""
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_json(v) for v in obj)
+    if isinstance(obj, (float, np.floating)):
+        value = float(obj)
+        return value if math.isfinite(value) else None
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        return _sanitize_json(obj.tolist())
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
+def _checkpoint_primitive(obj):
+    """Convert nested metadata into `weights_only=True`-safe primitive containers."""
+    if isinstance(obj, dict):
+        return {str(k): _checkpoint_primitive(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_checkpoint_primitive(v) for v in obj]
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.ndarray):
+        return _checkpoint_primitive(obj.tolist())
+    return obj
+
+
+def _chart_has_gauge_updates(ch: ChartDifficultyCache) -> bool:
+    if len(ch.n_judged) == 0:
+        return False
+    active = ~np.asarray(ch.is_rest, dtype=bool)
+    return bool(
+        np.any(
+            active
+            & (
+                (np.asarray(ch.n_judged, dtype=np.float64) > 0.0)
+                | (np.asarray(ch.hcn_lane_s, dtype=np.float64) > 0.0)
+            )
+        )
+    )
+
+
 def build_variant_model(
     variant: str,
     *,
@@ -379,8 +467,10 @@ def predict_charts(
                     {
                         "chart_idx": ch.chart_idx,
                         "chart_id": ch.chart_id,
+                        "song_group_id": ch.song_group_id,
                         "title": ch.title,
                         "diftype": ch.diftype,
+                        "level": int(ch.level),
                         "split": ch.split,
                         "labels": {
                             k: (None if not np.isfinite(v) else float(v))
@@ -393,70 +483,88 @@ def predict_charts(
                         "fatigue": fat_row.tolist(),
                         "trajectories": trajs,
                         "segment_rollup": seg_rollup,
+                        "has_gauge_updates": _chart_has_gauge_updates(ch),
                     }
                 )
     return preds, details
 
 
-def train_one_fold(
+def _fit_model(
     variant: str,
-    tr_charts: list[ChartDifficultyCache],
-    va_charts: list[ChartDifficultyCache],
+    fit_charts: list[ChartDifficultyCache],
     *,
-    seed: int = 42,
-    epochs: int = 100,
-    batch_size: int = 32,
-    scorer_lr: float = 1e-3,
-    sim_lr: float = 1.5e-2,
-    patience: int = 25,
-    bisect_steps: int = 18,
-    device: str = "cpu",
-    cache_meta: dict | None = None,
-) -> tuple[nn.Module, FoldScaler, bool, dict[str, np.ndarray], int]:
-    """Train one CV fold with train-fold-only scaling and fold-val early stopping."""
+    stop_charts: list[ChartDifficultyCache] | None,
+    seed: int,
+    epochs: int,
+    schedule_epochs: int,
+    batch_size: int,
+    scorer_lr: float,
+    sim_lr: float,
+    patience: int,
+    bisect_steps: int,
+    device: str,
+    source_names: tuple[str, ...] = EXPLICIT_DIFF_NAMES,
+) -> tuple[nn.Module, FoldScaler, bool, int, int]:
+    """Fit one model on `fit_charts`, optionally early-stopping on `stop_charts`.
+
+    Returns `(model, scaler, collapse_to_segments, best_epoch, optimizer_steps)`.
+    When `stop_charts` is `None`, no validation batch is built or evaluated and
+    the model trains for exactly `epochs` epochs with cosine horizon
+    `schedule_epochs`.
+    """
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
     spec = get_variant_spec(variant)
-    validate_variant_inputs(spec, tr_charts)
-    validate_variant_inputs(spec, va_charts)
-    source_names = _source_explicit_names(cache_meta)
+    validate_variant_inputs(spec, fit_charts)
+    if stop_charts is not None:
+        validate_variant_inputs(spec, stop_charts)
+
     scaler = FoldScaler.fit(
-        tr_charts,
+        fit_charts,
         explicit_names=spec.explicit_names,
         source_names=source_names,
         log1p_names=spec.log1p_names,
         exp_std_floor=spec.exp_std_floor,
     )
-    c_hand = tr_charts[0].h_1p.shape[1]
-    c_dp = tr_charts[0].d_1p.shape[1]
+    c_hand = fit_charts[0].h_1p.shape[1]
+    c_dp = fit_charts[0].d_1p.shape[1]
     model, collapse = build_variant_model(
         variant, c_hand=c_hand, c_dp=c_dp, bisect_steps=bisect_steps
     )
     model.to(device)
 
     opt = _make_optimizer(model, scorer_lr=scorer_lr, sim_lr=sim_lr)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=scorer_lr * 0.05)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt,
+        T_max=max(schedule_epochs, 1),
+        eta_min=scorer_lr * 0.05,
+    )
 
-    # Pre-collate full training and validation folds once to avoid per-epoch NumPy copies.
+    # Pre-collate the training fold once to avoid per-epoch NumPy copies.
     tr_batch_all, tr_targets_all, tr_masks_all = scaler.collate(
-        tr_charts, device=device, collapse_to_segments=collapse
+        fit_charts, device=device, collapse_to_segments=collapse
     )
-    va_batch, va_targets, va_masks = scaler.collate(
-        va_charts, device=device, collapse_to_segments=collapse
-    )
+    stop_batch = stop_targets = stop_masks = None
+    if stop_charts is not None:
+        stop_batch, stop_targets, stop_masks = scaler.collate(
+            stop_charts, device=device, collapse_to_segments=collapse
+        )
 
     best_loss = float("inf")
     best_epoch = 0
     best_state: dict[str, torch.Tensor] | None = None
     no_improve = 0
-    n_tr = len(tr_charts)
+    optimizer_steps = 0
+    n_tr = len(fit_charts)
 
     for epoch in range(1, epochs + 1):
         model.train()
         perm = rng.permutation(n_tr)
         for s in range(0, n_tr, batch_size):
-            idx_t = torch.as_tensor(perm[s : s + batch_size], dtype=torch.long, device=device)
+            idx_t = torch.as_tensor(
+                perm[s : s + batch_size], dtype=torch.long, device=device
+            )
             batch = tr_batch_all.select_rows(idx_t)
             targets = {g: tr_targets_all[g].index_select(0, idx_t) for g in GAUGE_NAMES}
             masks = {g: tr_masks_all[g].index_select(0, idx_t) for g in GAUGE_NAMES}
@@ -476,35 +584,478 @@ def train_one_fold(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            optimizer_steps += 1
         sched.step()
 
-        model.eval()
-        with torch.no_grad():
-            _, va_out = model(va_batch)
-            va_loss, _ = multi_gauge_loss(
-                va_out.pred,
-                va_targets,
-                va_masks,
-                scaler.target_std,
-                cal_reg=model.calibration_reg_loss(),
-            )
-            v_val = float(va_loss.item())
-        if v_val < best_loss - 1e-5:
-            best_loss = v_val
-            best_epoch = epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            no_improve = 0
-        else:
-            no_improve += 1
-            if no_improve >= patience:
-                break
+        if stop_batch is not None:
+            assert stop_targets is not None and stop_masks is not None
+            model.eval()
+            with torch.no_grad():
+                _, stop_out = model(stop_batch)
+                stop_loss, _ = multi_gauge_loss(
+                    stop_out.pred,
+                    stop_targets,
+                    stop_masks,
+                    scaler.target_std,
+                    cal_reg=model.calibration_reg_loss(),
+                )
+                v_val = float(stop_loss.item())
+            if v_val < best_loss - 1e-5:
+                best_loss = v_val
+                best_epoch = epoch
+                best_state = {
+                    k: v.detach().cpu().clone()
+                    for k, v in model.state_dict().items()
+                }
+                no_improve = 0
+            else:
+                no_improve += 1
+                if no_improve >= patience:
+                    break
 
-    if best_state is not None:
+    if stop_charts is None:
+        best_epoch = epochs
+    elif best_state is not None:
         model.load_state_dict(best_state)
+    return model, scaler, collapse, best_epoch, optimizer_steps
+
+
+def _distinct_song_groups(charts: list[ChartDifficultyCache]) -> set[str]:
+    return {ch.song_group_id or ch.chart_id for ch in charts}
+
+
+def _train_one_fold_with_steps(
+    variant: str,
+    tr_charts: list[ChartDifficultyCache],
+    va_charts: list[ChartDifficultyCache],
+    *,
+    seed: int = 42,
+    epochs: int = 100,
+    batch_size: int = 32,
+    scorer_lr: float = 1e-3,
+    sim_lr: float = 1.5e-2,
+    patience: int = 25,
+    bisect_steps: int = 18,
+    device: str = "cpu",
+    cache_meta: dict | None = None,
+    cv_protocol: CVProtocol = "fixed",
+    inner_folds: int = 4,
+) -> tuple[nn.Module, FoldScaler, bool, dict[str, np.ndarray], int, int]:
+    """Train one outer fold under the requested CV stopping protocol."""
+    if cv_protocol not in CV_PROTOCOLS:
+        raise ValueError(f"Unknown cv_protocol: {cv_protocol!r}")
+    spec = get_variant_spec(variant)
+    validate_variant_inputs(spec, tr_charts)
+    source_names = _source_explicit_names(cache_meta)
+
+    if cv_protocol == "fixed":
+        model, scaler, collapse, best_epoch, optimizer_steps = _fit_model(
+            variant,
+            tr_charts,
+            stop_charts=None,
+            seed=seed,
+            epochs=epochs,
+            schedule_epochs=epochs,
+            batch_size=batch_size,
+            scorer_lr=scorer_lr,
+            sim_lr=sim_lr,
+            patience=patience,
+            bisect_steps=bisect_steps,
+            device=device,
+            source_names=source_names,
+        )
+    elif cv_protocol == "inner":
+        groups = _distinct_song_groups(tr_charts)
+        if inner_folds < 2 or len(groups) < inner_folds or len(groups) < 2:
+            raise ValueError("Insufficient song groups for inner stopping")
+        inner_splits = make_song_group_folds(tr_charts, n_folds=inner_folds)
+        inner_idx = seed % inner_folds
+        inner_tr_idx, inner_va_idx = inner_splits[inner_idx]
+        inner_tr_charts = [tr_charts[i] for i in inner_tr_idx]
+        inner_va_charts = [tr_charts[i] for i in inner_va_idx]
+        _, _, _, inner_best_epoch, _ = _fit_model(
+            variant,
+            inner_tr_charts,
+            stop_charts=inner_va_charts,
+            seed=seed,
+            epochs=epochs,
+            schedule_epochs=epochs,
+            batch_size=batch_size,
+            scorer_lr=scorer_lr,
+            sim_lr=sim_lr,
+            patience=patience,
+            bisect_steps=bisect_steps,
+            device=device,
+            source_names=source_names,
+        )
+        # Re-initialize with the same seed and refit on the full outer training fold.
+        model, scaler, collapse, best_epoch, optimizer_steps = _fit_model(
+            variant,
+            tr_charts,
+            stop_charts=None,
+            seed=seed,
+            epochs=inner_best_epoch,
+            schedule_epochs=epochs,
+            batch_size=batch_size,
+            scorer_lr=scorer_lr,
+            sim_lr=sim_lr,
+            patience=patience,
+            bisect_steps=bisect_steps,
+            device=device,
+            source_names=source_names,
+        )
+    else:  # outer_early_stop (legacy Run 10 selection-biased protocol)
+        model, scaler, collapse, best_epoch, optimizer_steps = _fit_model(
+            variant,
+            tr_charts,
+            stop_charts=va_charts,
+            seed=seed,
+            epochs=epochs,
+            schedule_epochs=epochs,
+            batch_size=batch_size,
+            scorer_lr=scorer_lr,
+            sim_lr=sim_lr,
+            patience=patience,
+            bisect_steps=bisect_steps,
+            device=device,
+            source_names=source_names,
+        )
+
+    validate_variant_inputs(spec, va_charts)
     va_preds, _ = predict_charts(
         model, scaler, va_charts, collapse_to_segments=collapse, device=device
     )
+    return model, scaler, collapse, va_preds, best_epoch, optimizer_steps
+
+
+def train_one_fold(
+    variant: str,
+    tr_charts: list[ChartDifficultyCache],
+    va_charts: list[ChartDifficultyCache],
+    *,
+    seed: int = 42,
+    epochs: int = 100,
+    batch_size: int = 32,
+    scorer_lr: float = 1e-3,
+    sim_lr: float = 1.5e-2,
+    patience: int = 25,
+    bisect_steps: int = 18,
+    device: str = "cpu",
+    cache_meta: dict | None = None,
+    cv_protocol: CVProtocol = "fixed",
+    inner_folds: int = 4,
+) -> tuple[nn.Module, FoldScaler, bool, dict[str, np.ndarray], int]:
+    """Train one CV fold with train-fold-only scaling and the chosen CV protocol."""
+    model, scaler, collapse, va_preds, best_epoch, _ = _train_one_fold_with_steps(
+        variant,
+        tr_charts,
+        va_charts,
+        seed=seed,
+        epochs=epochs,
+        batch_size=batch_size,
+        scorer_lr=scorer_lr,
+        sim_lr=sim_lr,
+        patience=patience,
+        bisect_steps=bisect_steps,
+        device=device,
+        cache_meta=cache_meta,
+        cv_protocol=cv_protocol,
+        inner_folds=inner_folds,
+    )
     return model, scaler, collapse, va_preds, best_epoch
+
+
+def _fold_assignments_summary(
+    folds: list[tuple[list[int], list[int]]],
+    train_charts: list[ChartDifficultyCache],
+) -> list[dict]:
+    """Serialize outer fold assignments for provenance/reproducibility."""
+    rows: list[dict] = []
+    for fold_idx, (tr_idx, va_idx) in enumerate(folds):
+        rows.append(
+            {
+                "fold": int(fold_idx),
+                "train_indices": [int(i) for i in tr_idx],
+                "val_indices": [int(i) for i in va_idx],
+                "train_chart_ids": [train_charts[i].chart_id for i in tr_idx],
+                "val_chart_ids": [train_charts[i].chart_id for i in va_idx],
+                "val_song_group_ids": sorted(
+                    {train_charts[i].song_group_id or train_charts[i].chart_id for i in va_idx}
+                ),
+            }
+        )
+    return rows
+
+
+def _variant_metadata(
+    spec: VariantSpec,
+    folds: list[tuple[list[int], list[int]]],
+    train_charts: list[ChartDifficultyCache],
+    best_epochs: list[int],
+    optimizer_steps: list[int],
+) -> dict:
+    """Complete per-variant run metadata recorded in `cv_summary.json`."""
+    return {
+        "explicit_names": list(spec.explicit_names),
+        "explicit_dim": len(spec.explicit_names),
+        "explicit_pairs": [list(pair) for pair in explicit_mirror_pairs(spec.explicit_names)],
+        "explicit_signed_names": list(EXPLICIT_SIGNED_NAMES),
+        "log1p_names": list(spec.log1p_names),
+        "exp_std_floor": float(spec.exp_std_floor),
+        "input_mode": spec.input_mode,
+        "use_stamina": bool(spec.use_stamina),
+        "use_soflan_penalty": bool(spec.use_soflan_penalty),
+        "collapse_to_segments": bool(spec.collapse_to_segments),
+        "use_simulator": bool(spec.use_simulator),
+        "fold_assignments": _fold_assignments_summary(folds, train_charts),
+        "best_epochs": [int(epoch) for epoch in best_epochs],
+        "optimizer_steps": [int(steps) for steps in optimizer_steps],
+    }
+
+
+def _expand_to_subunit_length(values, chart: ChartDifficultyCache) -> np.ndarray:
+    """Expand collapsed segment-level curves back to original sub-unit length."""
+    arr = np.asarray(values, dtype=np.float64)
+    t = len(chart.n_judged)
+    if arr.ndim == 1 and arr.shape[0] == t:
+        return arr
+    if arr.ndim == 1:
+        uniq_segs = np.unique(chart.subunit_segment_idx)
+        if arr.shape[0] == len(uniq_segs):
+            seg_pos = np.searchsorted(uniq_segs, chart.subunit_segment_idx)
+            return arr[seg_pos]
+    return arr
+
+
+def _aggregate_chart_details(
+    chart: ChartDifficultyCache,
+    details: list[dict],
+) -> dict:
+    """Average per-model chart details in `float64` without rounding for export."""
+    if not details:
+        raise ValueError("Cannot aggregate empty chart details")
+    n_models = len(details)
+
+    def _mean_scalar_map(key: str, keys: tuple[str, ...]) -> dict[str, float] | None:
+        if any(d.get(key) is None for d in details):
+            return None
+        out: dict[str, float] = {}
+        for gauge in keys:
+            vals = [
+                float(d[key][gauge])
+                for d in details
+                if isinstance(d.get(key), dict)
+                and d[key].get(gauge) is not None
+            ]
+            out[gauge] = (
+                float(np.mean(np.asarray(vals, dtype=np.float64)))
+                if vals
+                else float("nan")
+            )
+        return out
+
+    pred = _mean_scalar_map("pred", GAUGE_NAMES)
+    assert pred is not None
+    s_star = _mean_scalar_map("s_star", SIM_GAUGE_NAMES)
+
+    def _mean_timeline(key: str) -> np.ndarray | None:
+        if any(d.get(key) is None for d in details):
+            return None
+        arrs = [_expand_to_subunit_length(d[key], chart) for d in details]
+        return np.stack(arrs, axis=0).mean(axis=0, dtype=np.float64)
+
+    d_t = _mean_timeline("d_t")
+    d_eff = _mean_timeline("d_eff")
+    fatigue = _mean_timeline("fatigue")
+
+    trajectories: dict[str, list[float]] | None
+    if any(d.get("trajectories") is None for d in details):
+        trajectories = None
+    else:
+        gauge_keys: list[str] = list(SIM_GAUGE_NAMES)
+        for item in details:
+            for gauge in item["trajectories"]:
+                if gauge not in gauge_keys:
+                    gauge_keys.append(gauge)
+        trajectories = {}
+        for gauge in gauge_keys:
+            if any(gauge not in d["trajectories"] for d in details):
+                continue
+            arrs = [
+                _expand_to_subunit_length(d["trajectories"][gauge], chart)
+                for d in details
+            ]
+            trajectories[gauge] = (
+                np.stack(arrs, axis=0).mean(axis=0, dtype=np.float64).tolist()
+            )
+
+    if d_t is not None and len(d_t) == len(chart.n_judged):
+        seg_rollup = rollup_segment_difficulties(
+            d_t,
+            chart.n_judged,
+            chart.subunit_segment_idx,
+            chart.is_rest,
+            len(chart.segments),
+        )
+    else:
+        seg_rollup = []
+
+    labels = {
+        str(k): (
+            None
+            if v is None or not math.isfinite(float(v))
+            else float(v)
+        )
+        for k, v in chart.labels.items()
+    }
+    return {
+        "chart_idx": int(chart.chart_idx),
+        "chart_id": chart.chart_id,
+        "song_group_id": chart.song_group_id,
+        "title": chart.title,
+        "diftype": chart.diftype,
+        "level": int(chart.level),
+        "split": chart.split,
+        "labels": labels,
+        "pred": pred,
+        "s_star": s_star,
+        "segments": chart.segments,
+        "subunit_segment_idx": chart.subunit_segment_idx.tolist(),
+        "subunit_start_ms": chart.subunit_start_ms.tolist(),
+        "subunit_end_ms": chart.subunit_end_ms.tolist(),
+        "n_judged": chart.n_judged.tolist(),
+        "duration_s": chart.duration_s.tolist(),
+        "hcn_lane_s": chart.hcn_lane_s.tolist(),
+        "cn_lane_s": chart.cn_lane_s.tolist(),
+        "is_rest": chart.is_rest.tolist(),
+        "d_t": None if d_t is None else d_t.tolist(),
+        "d_eff": None if d_eff is None else d_eff.tolist(),
+        "fatigue": None if fatigue is None else fatigue.tolist(),
+        "trajectories": trajectories,
+        "segment_rollup": seg_rollup,
+        "has_gauge_updates": _chart_has_gauge_updates(chart),
+        "n_models": int(n_models),
+    }
+
+
+def _write_details_json(
+    out_path: Path,
+    *,
+    prediction_split: str,
+    variant: str,
+    chart_entries: list[dict],
+    seeds: list[int] | tuple[int, ...],
+    n_folds: int,
+    cache_meta: dict | None,
+    cv_protocol: CVProtocol,
+) -> None:
+    prov = _provenance_from_cache_meta(cache_meta)
+    payload = {
+        "details_schema_version": 2,
+        "variant": variant,
+        "prediction_split": prediction_split,
+        "corpus_fingerprint": prov["corpus_fingerprint"],
+        "cache_schema_version": FEATURE_CACHE_SCHEMA_VERSION,
+        "feature_extraction_version": FEATURE_EXTRACTION_VERSION,
+        "checkpoint_sha256": prov["checkpoint_sha256"],
+        "calibrator_sha256": prov["calibrator_sha256"],
+        "features_sha256": prov["features_sha256"],
+        "cv_protocol": cv_protocol,
+        "selection_biased": cv_protocol == "outer_early_stop",
+        "seeds": [int(s) for s in seeds],
+        "folds": int(n_folds),
+        "n_charts": len(chart_entries),
+        "charts": chart_entries,
+    }
+    out_path.write_text(
+        json.dumps(_sanitize_json(payload), indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+
+
+def _scaler_to_checkpoint(scaler: FoldScaler) -> dict:
+    """Convert `FoldScaler` arrays to CPU tensors for `weights_only=True` loading."""
+    raw = asdict(scaler)
+
+    def _tensor(arr) -> torch.Tensor:
+        return torch.from_numpy(np.array(arr, copy=True))
+
+    return {
+        "h_mean": _tensor(raw["h_mean"]),
+        "d_mean": _tensor(raw["d_mean"]),
+        "exp_mean": _tensor(raw["exp_mean"]),
+        "exp_std": _tensor(raw["exp_std"]),
+        "target_std": {str(k): float(v) for k, v in raw["target_std"].items()},
+        "explicit_names": [str(name) for name in raw["explicit_names"]],
+        "source_indices": [int(idx) for idx in raw["source_indices"]],
+        "clip_z": float(raw["clip_z"]),
+        "log1p_indices": [int(idx) for idx in raw["log1p_indices"]],
+        "exp_std_floor": float(raw["exp_std_floor"]),
+    }
+
+
+def _save_fold_checkpoint(
+    out_path: Path,
+    *,
+    variant: str,
+    spec: VariantSpec,
+    model: nn.Module,
+    scaler: FoldScaler,
+    collapse: bool,
+    seed: int,
+    fold: int,
+    training_seed: int,
+    best_epoch: int,
+    optimizer_steps: int,
+    train_charts: list[ChartDifficultyCache],
+    holdout_charts: list[ChartDifficultyCache],
+    cache_meta: dict | None,
+    run_config: dict,
+    c_hand: int,
+    c_dp: int,
+    bisect_steps: int,
+) -> None:
+    """Save one seed/fold checkpoint immediately after training that fold."""
+    prov = _provenance_from_cache_meta(cache_meta)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    model_config = {
+        "variant": variant,
+        "c_hand": int(c_hand),
+        "c_dp": int(c_dp),
+        "d_exp": len(spec.explicit_names),
+        "input_mode": spec.input_mode,
+        "bottleneck_dim": 32,
+        "hidden_dim": 64,
+        "dropout": 0.20,
+        "init_bias": 8.0,
+        "use_stamina": bool(spec.use_stamina),
+        "use_soflan_penalty": bool(spec.use_soflan_penalty),
+        "use_simulator": bool(spec.use_simulator),
+        "bisect_steps": int(bisect_steps),
+    }
+    payload = {
+        "checkpoint_schema_version": 2,
+        "variant": variant,
+        "seed": int(seed),
+        "fold": int(fold),
+        "training_seed": int(training_seed),
+        "best_epoch": int(best_epoch),
+        "optimizer_steps": int(optimizer_steps),
+        "model_config": model_config,
+        "variant_spec": _checkpoint_primitive(asdict(spec)),
+        "state_dict": {
+            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+        },
+        "scaler": _scaler_to_checkpoint(scaler),
+        "collapse_to_segments": bool(collapse),
+        "corpus_fingerprint": prov["corpus_fingerprint"],
+        "cache_schema_version": FEATURE_CACHE_SCHEMA_VERSION,
+        "features_sha256": prov["features_sha256"],
+        "train_chart_ids": [ch.chart_id for ch in train_charts],
+        "holdout_chart_ids": [ch.chart_id for ch in holdout_charts],
+        "run_config": _checkpoint_primitive(run_config),
+    }
+    torch.save(payload, out_path)
 
 
 def run_cv_experiment(
@@ -521,17 +1072,40 @@ def run_cv_experiment(
     device: str = "cpu",
     save_dir: Path | None = None,
     cache_meta: dict | None = None,
+    cv_protocol: CVProtocol = "fixed",
+    inner_folds: int = 4,
+    export_oof: bool = False,
+    save_checkpoints: bool = False,
+    scorer_lr: float = 1e-3,
+    sim_lr: float = 1.5e-2,
 ) -> dict:
     """Run song-grouped 5-fold CV across seeds, plus optional untouched `val` ensemble eval."""
+    if cv_protocol not in CV_PROTOCOLS:
+        raise ValueError(f"Unknown cv_protocol: {cv_protocol!r}")
+    if val_charts is not None:
+        train_groups = _distinct_song_groups(train_charts)
+        val_groups = _distinct_song_groups(val_charts)
+        overlap = train_groups & val_groups
+        if overlap:
+            raise ValueError(
+                "Song-group overlap between train_charts and val_charts: "
+                f"{sorted(overlap)[:5]}"
+            )
+    if save_dir is not None:
+        save_dir = Path(save_dir)
+
     if variant == "B0":
         folds = make_song_group_folds(train_charts, n_folds=n_folds)
         oof_preds = {g: np.zeros(len(train_charts), dtype=np.float64) for g in GAUGE_NAMES}
-        for tr_idx, va_idx in folds:
+        chart_fold: dict[int, int] = {}
+        for f_idx, (tr_idx, va_idx) in enumerate(folds):
             fp = _fit_predict_b0_fold(
                 [train_charts[i] for i in tr_idx], [train_charts[i] for i in va_idx]
             )
             for g in GAUGE_NAMES:
                 oof_preds[g][va_idx] = fp[g]
+            for i in va_idx:
+                chart_fold[i] = f_idx
         cv_m = compute_metrics(train_charts, oof_preds)
         result: dict = {
             "variant": "B0",
@@ -541,9 +1115,89 @@ def run_cv_experiment(
             "cv_std": {k: 0.0 for k in cv_m},
             "oof_ensemble_metrics": cv_m,
         }
+        source_names_b0 = _source_explicit_names(cache_meta)
+        result.update(
+            {
+                "explicit_names": list(source_names_b0),
+                "explicit_dim": len(source_names_b0),
+                "explicit_pairs": [
+                    list(pair) for pair in explicit_mirror_pairs(source_names_b0)
+                ],
+                "explicit_signed_names": list(EXPLICIT_SIGNED_NAMES),
+                "log1p_names": [],
+                "exp_std_floor": 1e-3,
+                "input_mode": "chart_ridge",
+                "use_stamina": False,
+                "use_soflan_penalty": False,
+                "collapse_to_segments": False,
+                "use_simulator": False,
+                "fold_assignments": _fold_assignments_summary(folds, train_charts),
+                "best_epochs": [],
+                "optimizer_steps": [],
+                "cv_protocol": cv_protocol,
+                "selection_biased": cv_protocol == "outer_early_stop",
+            }
+        )
+        val_preds = None
         if val_charts:
             val_preds = _fit_predict_b0_fold(train_charts, val_charts)
             result["val_ensemble_metrics"] = compute_metrics(val_charts, val_preds)
+        if save_dir is not None:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            if export_oof:
+                entries: list[dict] = []
+                for i, ch in enumerate(train_charts):
+                    detail = {
+                        "pred": {g: float(oof_preds[g][i]) for g in GAUGE_NAMES},
+                        "s_star": None,
+                        "d_t": None,
+                        "d_eff": None,
+                        "fatigue": None,
+                        "trajectories": None,
+                    }
+                    entry = _aggregate_chart_details(ch, [detail])
+                    entry["fold"] = int(chart_fold[i])
+                    entry["model_seeds"] = [0]
+                    entry["seeds"] = [0]
+                    entry["n_models"] = 1
+                    entries.append(entry)
+                _write_details_json(
+                    save_dir / f"{variant}_train_oof_details.json",
+                    prediction_split="train-OOF",
+                    variant=variant,
+                    chart_entries=entries,
+                    seeds=[0],
+                    n_folds=n_folds,
+                    cache_meta=cache_meta,
+                    cv_protocol=cv_protocol,
+                )
+            if val_charts and val_preds is not None:
+                entries = []
+                for j, ch in enumerate(val_charts):
+                    detail = {
+                        "pred": {g: float(val_preds[g][j]) for g in GAUGE_NAMES},
+                        "s_star": None,
+                        "d_t": None,
+                        "d_eff": None,
+                        "fatigue": None,
+                        "trajectories": None,
+                    }
+                    entry = _aggregate_chart_details(ch, [detail])
+                    entry["fold"] = None
+                    entry["model_seeds"] = [0]
+                    entry["seeds"] = [0]
+                    entry["n_models"] = 1
+                    entries.append(entry)
+                _write_details_json(
+                    save_dir / f"{variant}_val_details.json",
+                    prediction_split="val",
+                    variant=variant,
+                    chart_entries=entries,
+                    seeds=[0],
+                    n_folds=n_folds,
+                    cache_meta=cache_meta,
+                    cv_protocol=cv_protocol,
+                )
         return result
 
     spec = get_variant_spec(variant)
@@ -552,12 +1206,43 @@ def run_cv_experiment(
         validate_variant_inputs(spec, val_charts)
 
     folds = make_song_group_folds(train_charts, n_folds=n_folds)
+    chart_fold: dict[int, int] = {}
+    for f_idx, (_, va_idx) in enumerate(folds):
+        for i in va_idx:
+            chart_fold[i] = f_idx
     per_seed_metrics: list[dict[str, float]] = []
     oof_seed_preds: list[dict[str, np.ndarray]] = []
     val_seed_metrics: list[dict[str, float]] = []
     val_seed_preds: list[dict[str, np.ndarray]] = []
     best_epochs: list[int] = []
-    trained_bundles: list[tuple[int, int, nn.Module, FoldScaler, bool]] = []
+    optimizer_steps: list[int] = []
+    oof_details_by_chart: list[list[dict]] | None = (
+        [[] for _ in range(len(train_charts))]
+        if (save_dir is not None and export_oof)
+        else None
+    )
+    val_details_by_chart: list[list[dict]] | None = (
+        [[] for _ in range(len(val_charts))]
+        if (save_dir is not None and val_charts)
+        else None
+    )
+    c_hand = int(train_charts[0].h_1p.shape[1])
+    c_dp = int(train_charts[0].d_1p.shape[1])
+    run_config = {
+        "variant": variant,
+        "cv_protocol": cv_protocol,
+        "selection_biased": cv_protocol == "outer_early_stop",
+        "inner_folds": inner_folds,
+        "seeds": list(seeds),
+        "n_folds": n_folds,
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "patience": patience,
+        "bisect_steps": bisect_steps,
+        "scorer_lr": scorer_lr,
+        "sim_lr": sim_lr,
+        "device": device,
+    }
 
     for seed in seeds:
         oof = {g: np.zeros(len(train_charts), dtype=np.float64) for g in GAUGE_NAMES}
@@ -569,29 +1254,86 @@ def run_cv_experiment(
         for f_idx, (tr_idx, va_idx) in enumerate(folds):
             tr_sub = [train_charts[i] for i in tr_idx]
             va_sub = [train_charts[i] for i in va_idx]
-            model, scaler, collapse, va_preds, ep = train_one_fold(
-                variant,
-                tr_sub,
-                va_sub,
-                seed=seed * 100 + f_idx,
-                epochs=epochs,
-                batch_size=batch_size,
-                patience=patience,
-                bisect_steps=bisect_steps,
-                device=device,
-                cache_meta=cache_meta,
+            training_seed = int(seed) * 100 + int(f_idx)
+            model, scaler, collapse, va_preds, ep, opt_steps = (
+                _train_one_fold_with_steps(
+                    variant,
+                    tr_sub,
+                    va_sub,
+                    seed=training_seed,
+                    epochs=epochs,
+                    batch_size=batch_size,
+                    scorer_lr=scorer_lr,
+                    sim_lr=sim_lr,
+                    patience=patience,
+                    bisect_steps=bisect_steps,
+                    device=device,
+                    cache_meta=cache_meta,
+                    cv_protocol=cv_protocol,
+                    inner_folds=inner_folds,
+                )
             )
             best_epochs.append(ep)
+            optimizer_steps.append(opt_steps)
             for g in GAUGE_NAMES:
                 oof[g][va_idx] = va_preds[g]
-            if val_charts and val_acc is not None:
-                vp, _ = predict_charts(
-                    model, scaler, val_charts, collapse_to_segments=collapse, device=device
+            if oof_details_by_chart is not None:
+                _, dets = predict_charts(
+                    model,
+                    scaler,
+                    va_sub,
+                    collapse_to_segments=collapse,
+                    device=device,
+                    return_details=True,
                 )
+                assert dets is not None
+                for local_i, global_i in enumerate(va_idx):
+                    oof_details_by_chart[global_i].append(dets[local_i])
+            if val_charts and val_acc is not None:
+                if val_details_by_chart is not None:
+                    vp, vdets = predict_charts(
+                        model,
+                        scaler,
+                        val_charts,
+                        collapse_to_segments=collapse,
+                        device=device,
+                        return_details=True,
+                    )
+                    assert vdets is not None
+                    for j, det in enumerate(vdets):
+                        val_details_by_chart[j].append(det)
+                else:
+                    vp, _ = predict_charts(
+                        model,
+                        scaler,
+                        val_charts,
+                        collapse_to_segments=collapse,
+                        device=device,
+                    )
                 for g in GAUGE_NAMES:
                     val_acc[g] += vp[g] / n_folds
-            if save_dir is not None:
-                trained_bundles.append((seed, f_idx, model, scaler, collapse))
+            if save_dir is not None and save_checkpoints:
+                _save_fold_checkpoint(
+                    save_dir / f"{variant}_seed{seed}_folds" / f"fold{f_idx}.pt",
+                    variant=variant,
+                    spec=spec,
+                    model=model,
+                    scaler=scaler,
+                    collapse=collapse,
+                    seed=int(seed),
+                    fold=int(f_idx),
+                    training_seed=training_seed,
+                    best_epoch=int(ep),
+                    optimizer_steps=int(opt_steps),
+                    train_charts=tr_sub,
+                    holdout_charts=va_sub,
+                    cache_meta=cache_meta,
+                    run_config=run_config,
+                    c_hand=c_hand,
+                    c_dp=c_dp,
+                    bisect_steps=bisect_steps,
+                )
+            del model, scaler
 
         oof_seed_preds.append(oof)
         seed_m = compute_metrics(train_charts, oof)
@@ -624,6 +1366,9 @@ def run_cv_experiment(
         "cv_mean": cv_mean,
         "cv_std": cv_std,
         "oof_ensemble_metrics": compute_metrics(train_charts, oof_ens),
+        **_variant_metadata(spec, folds, train_charts, best_epochs, optimizer_steps),
+        "cv_protocol": cv_protocol,
+        "selection_biased": cv_protocol == "outer_early_stop",
     }
 
     if val_charts and val_seed_preds:
@@ -634,125 +1379,56 @@ def run_cv_experiment(
         res["val_std"] = val_std
         res["val_ensemble_metrics"] = compute_metrics(val_charts, val_ens)
 
-    if save_dir is not None and trained_bundles:
+    if save_dir is not None:
         save_dir.mkdir(parents=True, exist_ok=True)
-        # Export detailed per-chart predictions (averaged over all fold/seed models) for HTML report.
-        if val_charts:
-            _export_ensemble_details(
-                trained_bundles, val_charts, save_dir / f"{variant}_val_details.json", device=device
+        if export_oof and oof_details_by_chart is not None:
+            entries = []
+            for i, ch in enumerate(train_charts):
+                dets = oof_details_by_chart[i]
+                entry = _aggregate_chart_details(ch, dets)
+                fold_i = int(chart_fold[i])
+                entry["fold"] = fold_i
+                entry["model_seeds"] = [
+                    int(s) * 100 + fold_i for s in seeds
+                ]
+                entry["n_models"] = len(dets)
+                entries.append(entry)
+            _write_details_json(
+                save_dir / f"{variant}_train_oof_details.json",
+                prediction_split="train-OOF",
+                variant=variant,
+                chart_entries=entries,
+                seeds=seeds,
+                n_folds=n_folds,
+                cache_meta=cache_meta,
+                cv_protocol=cv_protocol,
             )
-        # Save seed-0 fold-0..4 checkpoints & scalers for reproducibility.
-        s0 = seeds[0]
-        ckpt_dir = save_dir / f"{variant}_seed{s0}_folds"
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        for seed, f_idx, model, scaler, collapse in trained_bundles:
-            if seed == s0:
-                torch.save(
-                    {
-                        "variant": variant,
-                        "seed": seed,
-                        "fold": f_idx,
-                        "collapse_to_segments": collapse,
-                        "state_dict": model.state_dict(),
-                        "scaler": asdict(scaler),
-                    },
-                    ckpt_dir / f"fold{f_idx}.pt",
-                )
+        if val_charts and val_details_by_chart is not None:
+            entries = []
+            val_model_seeds = [
+                int(s) * 100 + f_idx
+                for s in seeds
+                for f_idx in range(n_folds)
+            ]
+            for j, ch in enumerate(val_charts):
+                dets = val_details_by_chart[j]
+                entry = _aggregate_chart_details(ch, dets)
+                entry["fold"] = None
+                entry["model_seeds"] = list(val_model_seeds)
+                entry["n_models"] = len(dets)
+                entries.append(entry)
+            _write_details_json(
+                save_dir / f"{variant}_val_details.json",
+                prediction_split="val",
+                variant=variant,
+                chart_entries=entries,
+                seeds=seeds,
+                n_folds=n_folds,
+                cache_meta=cache_meta,
+                cv_protocol=cv_protocol,
+            )
 
     return res
-
-
-def _export_ensemble_details(
-    bundles: list[tuple[int, int, nn.Module, FoldScaler, bool]],
-    charts: list[ChartDifficultyCache],
-    out_path: Path,
-    *,
-    device: str = "cpu",
-) -> None:
-    """Average sub-unit `d_t`, `d_eff`, `fatigue`, predictions, and trajectories across ensemble."""
-    n = len(charts)
-    n_models = len(bundles)
-    acc: list[dict] | None = None
-
-    for _, _, model, scaler, collapse in bundles:
-        _, dets = predict_charts(
-            model, scaler, charts, collapse_to_segments=collapse, device=device, return_details=True
-        )
-        assert dets is not None
-        if acc is None:
-            acc = []
-            for d in dets:
-                acc.append(
-                    {
-                        **d,
-                        "pred": {k: v / n_models for k, v in d["pred"].items()},
-                        "s_star": {k: v / n_models for k, v in d["s_star"].items()},
-                        "d_t": np.asarray(d["d_t"], dtype=np.float64) / n_models,
-                        "d_eff": np.asarray(d["d_eff"], dtype=np.float64) / n_models,
-                        "fatigue": np.asarray(d["fatigue"], dtype=np.float64) / n_models,
-                        "trajectories": (
-                            {k: np.asarray(v, dtype=np.float64) / n_models for k, v in d["trajectories"].items()}
-                            if d["trajectories"] is not None
-                            else None
-                        ),
-                    }
-                )
-        else:
-            for i, d in enumerate(dets):
-                for k, v in d["pred"].items():
-                    acc[i]["pred"][k] += v / n_models
-                for k, v in d["s_star"].items():
-                    acc[i]["s_star"][k] += v / n_models
-                acc[i]["d_t"] += np.asarray(d["d_t"], dtype=np.float64) / n_models
-                acc[i]["d_eff"] += np.asarray(d["d_eff"], dtype=np.float64) / n_models
-                acc[i]["fatigue"] += np.asarray(d["fatigue"], dtype=np.float64) / n_models
-                if acc[i]["trajectories"] is not None and d["trajectories"] is not None:
-                    for k, v in d["trajectories"].items():
-                        acc[i]["trajectories"][k] += np.asarray(v, dtype=np.float64) / n_models
-
-    assert acc is not None
-    serialized = []
-    for i, item in enumerate(acc):
-        ch = charts[i]
-        d_arr = item["d_t"].astype(np.float32)
-        seg_roll = (
-            rollup_segment_difficulties(
-                d_arr, ch.n_judged, ch.subunit_segment_idx, ch.is_rest, len(ch.segments)
-            )
-            if len(d_arr) == len(ch.n_judged)
-            else []
-        )
-        serialized.append(
-            {
-                "chart_idx": item["chart_idx"],
-                "chart_id": item["chart_id"],
-                "title": item["title"],
-                "diftype": item["diftype"],
-                "split": item["split"],
-                "labels": item["labels"],
-                "pred": item["pred"],
-                "s_star": item["s_star"],
-                "segments": ch.segments,
-                "subunit_segment_idx": ch.subunit_segment_idx.tolist(),
-                "subunit_start_ms": ch.subunit_start_ms.tolist(),
-                "subunit_end_ms": ch.subunit_end_ms.tolist(),
-                "n_judged": ch.n_judged.tolist(),
-                "duration_s": ch.duration_s.tolist(),
-                "hcn_lane_s": ch.hcn_lane_s.tolist(),
-                "cn_lane_s": ch.cn_lane_s.tolist(),
-                "is_rest": ch.is_rest.tolist(),
-                "d_t": [round(float(x), 4) for x in d_arr],
-                "d_eff": [round(float(x), 4) for x in item["d_eff"]],
-                "fatigue": [round(float(x), 4) for x in item["fatigue"]],
-                "trajectories": (
-                    {k: [round(float(x), 3) for x in v] for k, v in item["trajectories"].items()}
-                    if item["trajectories"] is not None
-                    else None
-                ),
-                "segment_rollup": seg_roll,
-            }
-        )
-    out_path.write_text(json.dumps({"n_charts": n, "charts": serialized}), encoding="utf-8")
 
 
 def _format_row(res: dict, split_key: str = "cv_mean", std_key: str | None = "cv_std") -> str:
@@ -787,6 +1463,23 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--bisect-steps", type=int, default=18)
     parser.add_argument("--num-threads", type=int, default=0)
     parser.add_argument("--eval-val", action="store_true", help="Evaluate locked CV ensemble on untouched val.")
+    parser.add_argument(
+        "--cv-protocol",
+        choices=("fixed", "inner", "outer_early_stop"),
+        default="fixed",
+        help="CV stopping protocol: fixed epochs, inner-holdout early stop, or legacy outer early stop.",
+    )
+    parser.add_argument("--inner-folds", type=int, default=4)
+    parser.add_argument(
+        "--export-oof",
+        action="store_true",
+        help="Export train-OOF detailed chart curves using only models that excluded each chart.",
+    )
+    parser.add_argument(
+        "--save-checkpoints",
+        action="store_true",
+        help="Save every seed x fold model checkpoint, scaler, and provenance.",
+    )
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args(argv)
     if args.num_threads > 0:
@@ -820,8 +1513,12 @@ def main(argv: list[str] | None = None) -> None:
             patience=args.patience,
             bisect_steps=args.bisect_steps,
             device=args.device,
-            save_dir=out_dir if args.eval_val else None,
+            save_dir=out_dir,
             cache_meta=cache_meta,
+            cv_protocol=args.cv_protocol,
+            inner_folds=args.inner_folds,
+            export_oof=args.export_oof,
+            save_checkpoints=args.save_checkpoints,
         )
         summary[variant] = res
         dt = time.perf_counter() - vt0
@@ -829,17 +1526,46 @@ def main(argv: list[str] | None = None) -> None:
         if val_charts is not None and "val_ensemble_metrics" in res:
             print(f"[VAL ens ] {_format_row(res, 'val_ensemble_metrics', None)}", flush=True)
 
+    prov = _provenance_from_cache_meta(cache_meta)
     payload = {
+        "run_schema_version": 2,
         "cache_meta": cache_meta,
+        "corpus_fingerprint": prov["corpus_fingerprint"],
+        "feature_cache_schema_version": prov["cache_schema_version"],
+        "feature_extraction_version": prov["feature_extraction_version"],
+        "checkpoint_sha256": prov["checkpoint_sha256"],
+        "calibrator_sha256": prov["calibrator_sha256"],
+        "features_sha256": prov["features_sha256"],
+        "variants": list(args.variants),
+        "seeds": list(args.seeds),
+        "folds": args.folds,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "patience": args.patience,
+        "bisect_steps": args.bisect_steps,
+        "cv_protocol": args.cv_protocol,
+        "inner_folds": args.inner_folds,
+        "selection_biased": args.cv_protocol == "outer_early_stop",
+        "scorer_lr": 1e-3,
+        "sim_lr": 1.5e-2,
+        "weight_decay": 2e-2,
+        "clip_z": 6.0,
+        "gauge_weights": dict(DEFAULT_GAUGE_WEIGHTS),
+        "huber_delta": 0.5,
+        "lambda_gap": 0.25,
+        "lambda_cal": 0.005,
+        "device": args.device,
+        "num_threads": args.num_threads,
         "n_train": len(train_charts),
         "n_val": len(val_charts) if val_charts is not None else 0,
-        "folds": args.folds,
-        "seeds": args.seeds,
-        "epochs": args.epochs,
+        "eval_val": val_charts is not None,
         "elapsed_s": time.perf_counter() - t0,
         "results": summary,
     }
-    (out_dir / "cv_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    (out_dir / "cv_summary.json").write_text(
+        json.dumps(_sanitize_json(payload), indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
     print(f"Saved summary to {out_dir / 'cv_summary.json'} ({payload['elapsed_s']:.1f}s total)")
 
 
