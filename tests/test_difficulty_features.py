@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,8 +24,11 @@ from iidx_dp.difficulty_features import (
     EXPLICIT_DIFF_NAMES,
     EXPLICIT_PAIR_INDICES,
     EXPLICIT_SIGNED_INDICES,
+    SubUnit,
+    _count_hand_transitions,
     build_dp12_feature_cache,
     build_subunits,
+    compute_chart_soflan_metadata,
     compute_subunit_explicit_features,
     extract_chart_difficulty_features,
     load_feature_cache,
@@ -32,7 +36,13 @@ from iidx_dp.difficulty_features import (
 )
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import DPReadoutCalibrator
-from iidx_dp.dp_segmentation import SegmentationConfig, build_atomic_units, segment_chart
+from iidx_dp.dp_segmentation import (
+    ChartSegment,
+    SegmentationConfig,
+    build_atomic_units,
+    extract_full_chart_sequences,
+    segment_chart,
+)
 from iidx_dp.hand_model import HandModel
 from iidx_dp.hand_readout import HandReadoutCalibrator
 
@@ -193,6 +203,37 @@ class TestDifficultyFeatures(unittest.TestCase):
         self.assertTrue(bool(ch.has_ev_1p.all()))
         self.assertTrue(bool(ch.has_ev_2p.all()))
 
+    def test_extended_mechanical_features_and_soflan_metadata(self) -> None:
+        # 1P scratch stream (16th notes at 150 BPM -> 100ms), 2<->3 ring trill, 1+7 wide chord, jump S<->6.
+        rows = [
+            (0.00, {0: int(TAP), 1: int(TAP), 7: int(TAP)}),
+            (0.25, {0: int(TAP), 2: int(TAP)}),
+            (0.50, {0: int(TAP), 3: int(TAP)}),
+            (0.75, {0: int(TAP), 6: int(TAP)}),
+            (1.00, {0: int(TAP), 2: int(TAP)}),
+            (1.25, {3: int(TAP)}),
+        ]
+        ev = _make_chart(rows, bpm=150.0)
+        model, cal = _tiny_model_and_calibrator()
+        ch = extract_chart_difficulty_features(ev, model, cal, seg_cfg=SegmentationConfig(coord_layer="final"))
+        self.assertEqual(ch.x_exp.shape[1], EXPLICIT_DIFF_DIM)
+        for name in (
+            "log_scr_stream_180_1p",
+            "log_scr_fast_120_1p",
+            "log_peak_1s_scr_1p",
+            "log_scr_with_key_1p",
+            "log_jump_scr_250_1p",
+            "log_ring_trill_23_1p",
+            "log_wide_17_1p",
+        ):
+            idx = EXPLICIT_DIFF_NAMES.index(name)
+            self.assertGreater(float(ch.x_exp[0, idx]), 0.0, f"Expected positive {name}")
+        # Constant-BPM chart must have zero soflan metadata.
+        self.assertIsNotNone(ch.slow_read_log)
+        self.assertIsNotNone(ch.no_rest_bpm_jump)
+        self.assertAlmostEqual(float(ch.slow_read_log.max()), 0.0, places=6)
+        self.assertAlmostEqual(float(ch.no_rest_bpm_jump.max()), 0.0, places=6)
+
     def test_home_conflict_and_muri_scratch_rules(self) -> None:
         idx_conf = EXPLICIT_DIFF_NAMES.index("home_conflict_rate_1p")
         idx_muri = EXPLICIT_DIFF_NAMES.index("muri_scratch_rate_1p")
@@ -280,6 +321,456 @@ class TestDifficultyFeatures(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 build_dp12_feature_cache("nonexistent", "nonexistent", Path(td) / "bad", splits=("test",))
+
+    def test_subunit_event_bounds_match_both_backbone_paths(self) -> None:
+        model, cal = _tiny_model_and_calibrator(seed=5)
+        cfg = SegmentationConfig(coord_layer="final")
+
+        def _check(ev: ChartEvents) -> None:
+            segs, units, _ = segment_chart(ev, model, cal, cfg)
+            sus = build_subunits(ev, segs, units)
+            ch = extract_chart_difficulty_features(ev, model, cal, seg_cfg=cfg)
+            seg_by_idx = {s.segment_index: s for s in segs}
+            seq_cache: dict[int, object] = {}
+            for su in sus:
+                self.assertEqual(
+                    su.start_event_idx,
+                    int(np.searchsorted(ev.times_ms, su.start_ms, side="left")),
+                )
+                self.assertEqual(
+                    su.end_event_idx,
+                    int(np.searchsorted(ev.times_ms, su.end_ms, side="left")),
+                )
+                self.assertEqual(su.segment_start_event_idx, seg_by_idx[su.segment_index].start_event_idx)
+                if su.is_rest:
+                    continue
+                seg = seg_by_idx[su.segment_index]
+                if seg.segment_index not in seq_cache:
+                    seq_cache[seg.segment_index] = extract_full_chart_sequences(
+                        model,
+                        ev,
+                        start_ms=seg.start_ms,
+                        end_ms=seg.end_ms,
+                        coord_layer=cal.coord_layer,
+                        window_ms=cfg.window_ms,
+                        stride_ms=cfg.stride_ms,
+                    )
+                seqs = seq_cache[seg.segment_index]
+                a1 = int(np.searchsorted(seqs.raw_idx_1p, su.start_event_idx, side="left"))
+                b1 = int(np.searchsorted(seqs.raw_idx_1p, su.end_event_idx, side="left"))
+                a2 = int(np.searchsorted(seqs.raw_idx_2p, su.start_event_idx, side="left"))
+                b2 = int(np.searchsorted(seqs.raw_idx_2p, su.end_event_idx, side="left"))
+                if b1 > a1:
+                    self.assertTrue(bool(ch.has_ev_1p[su.subunit_index]))
+                    self.assertLess(
+                        float(
+                            np.abs(
+                                ch.h_1p[su.subunit_index]
+                                - seqs.hand_1p[a1:b1].mean(axis=0)
+                            ).max()
+                        ),
+                        1e-6,
+                    )
+                if b2 > a2:
+                    self.assertTrue(bool(ch.has_ev_2p[su.subunit_index]))
+                    self.assertLess(
+                        float(
+                            np.abs(
+                                ch.h_2p[su.subunit_index]
+                                - seqs.hand_2p[a2:b2].mean(axis=0)
+                            ).max()
+                        ),
+                        1e-6,
+                    )
+
+        # Short direct-encoded chart.
+        short_rows = [
+            (0.5 * i, {1: int(TAP), 15: int(TAP)} if i % 2 == 0 else {4: int(TAP), 10: int(TAP)})
+            for i in range(16)
+        ]
+        _check(_make_chart(short_rows, bpm=150.0))
+        # Very slow single-unit chart -> >16 s segment goes through the long fallback.
+        long_rows = [
+            (0.5 * i, {1: int(TAP), 15: int(TAP)}) for i in range(1, 8)
+        ]
+        long_ev = _make_chart(long_rows, bpm=10.0)
+        long_segs, long_units, _ = segment_chart(long_ev, model, cal, cfg)
+        long_sus = build_subunits(long_ev, long_segs, long_units)
+        self.assertTrue(any(s.duration_ms > cfg.window_ms for s in long_segs))
+        _check(long_ev)
+
+    def test_soflan_jump_skips_short_empty_unit(self) -> None:
+        lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = int(TAP)
+        lanes[1, 1] = int(TAP)
+        ev = ChartEvents(
+            chart_id="soflan_short_empty",
+            lanes=lanes,
+            times_ms=np.array([990.0, 1050.0], dtype=np.float64),
+            beats=np.array([3.5, 4.5], dtype=np.float64),
+            bpm_beats=np.array([0.0, 4.0], dtype=np.float64),
+            bpm_values=np.array([150.0, 300.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        slow_read, jump = compute_chart_soflan_metadata(
+            ev,
+            np.array([0.0, 4.0, 4.5]),
+            np.array([4.0, 4.5, 8.0]),
+            np.array([0.0, 1000.0, 1050.0]),
+            np.array([1000.0, 1050.0, 2000.0]),
+            np.array([False, True, False]),
+        )
+        self.assertEqual(slow_read.shape, (3,))
+        self.assertAlmostEqual(float(jump[0]), 0.0, places=6)
+        self.assertAlmostEqual(float(jump[1]), 0.0, places=6)
+        self.assertAlmostEqual(float(jump[2]), math.log(2.0), places=6)
+
+    def test_soflan_jump_skips_consecutive_empty_units(self) -> None:
+        lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = int(TAP)
+        lanes[1, 1] = int(TAP)
+        ev = ChartEvents(
+            chart_id="soflan_consecutive_empty",
+            lanes=lanes,
+            times_ms=np.array([990.0, 1050.0], dtype=np.float64),
+            beats=np.array([3.5, 4.5], dtype=np.float64),
+            bpm_beats=np.array([0.0, 4.0], dtype=np.float64),
+            bpm_values=np.array([150.0, 300.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        _, jump = compute_chart_soflan_metadata(
+            ev,
+            np.array([0.0, 4.0, 4.1, 4.2]),
+            np.array([4.0, 4.1, 4.2, 8.0]),
+            np.array([0.0, 1000.0, 1010.0, 1020.0]),
+            np.array([1000.0, 1010.0, 1020.0, 2000.0]),
+            np.array([False, True, True, False]),
+        )
+        self.assertAlmostEqual(float(jump[3]), math.log(2.0), places=6)
+        self.assertEqual(float(jump[:3].max()), 0.0)
+
+    def test_soflan_gap_boundary_is_800ms(self) -> None:
+        for gap_ms, expected in ((799.999, math.log(2.0)), (800.0, 0.0), (800.001, 0.0)):
+            lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+            lanes[0, 1] = int(TAP)
+            lanes[1, 1] = int(TAP)
+            ev = ChartEvents(
+                chart_id="soflan_gap",
+                lanes=lanes,
+                times_ms=np.array([1000.0, 1000.0 + gap_ms], dtype=np.float64),
+                beats=np.array([3.9, 4.5], dtype=np.float64),
+                bpm_beats=np.array([0.0, 4.0], dtype=np.float64),
+                bpm_values=np.array([150.0, 300.0], dtype=np.float64),
+                active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+            )
+            _, jump = compute_chart_soflan_metadata(
+                ev,
+                np.array([0.0, 4.5]),
+                np.array([4.0, 8.0]),
+                np.array([0.0, 1000.0]),
+                np.array([1000.0, 3000.0]),
+                np.array([False, False]),
+            )
+            self.assertAlmostEqual(float(jump[1]), expected, places=6, msg=f"gap={gap_ms}")
+            self.assertAlmostEqual(float(jump[0]), 0.0, places=6)
+
+    def test_soflan_uses_maximum_jump_per_destination(self) -> None:
+        lanes = np.zeros((4, RAW_DP_LANES), dtype=np.uint8)
+        lanes[:, 1] = int(TAP)
+        ev = ChartEvents(
+            chart_id="soflan_max",
+            lanes=lanes,
+            times_ms=np.array([990.0, 1050.0, 1080.0, 1120.0], dtype=np.float64),
+            beats=np.array([3.9, 4.5, 4.9, 5.5], dtype=np.float64),
+            bpm_beats=np.array([0.0, 4.0, 5.0], dtype=np.float64),
+            bpm_values=np.array([100.0, 200.0, 800.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        _, jump = compute_chart_soflan_metadata(
+            ev,
+            np.array([0.0, 4.0]),
+            np.array([4.0, 8.0]),
+            np.array([0.0, 1000.0]),
+            np.array([1000.0, 3000.0]),
+            np.array([False, False]),
+        )
+        self.assertAlmostEqual(float(jump[1]), math.log(4.0), places=6)
+        self.assertAlmostEqual(float(jump[0]), 0.0, places=6)
+
+    def test_slow_read_strict_two_percent_threshold(self) -> None:
+        lanes = np.zeros((1, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = int(TAP)
+        lanes[0, 15] = int(TAP)
+        ev = ChartEvents(
+            chart_id="slow_read",
+            lanes=lanes,
+            times_ms=np.array([0.0], dtype=np.float64),
+            beats=np.array([0.0], dtype=np.float64),
+            bpm_beats=np.array([0.0, 4.0], dtype=np.float64),
+            bpm_values=np.array([100.0, 150.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        for ratio, expected in (
+            (1.0199, 0.0),
+            (1.02, 0.0),
+            (1.0201, math.log(1.0201)),
+        ):
+            slow_read, _ = compute_chart_soflan_metadata(
+                ev,
+                np.array([0.0]),
+                np.array([4.0]),
+                np.array([0.0]),
+                np.array([1600.0 * ratio]),
+                np.array([False]),
+            )
+            self.assertAlmostEqual(float(slow_read[0]), expected, places=5, msg=f"R={ratio}")
+
+    def test_local_bpm_jump_resets_at_segment_boundary(self) -> None:
+        lanes = np.zeros((3, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = int(TAP)
+        lanes[1, 1] = int(TAP)
+        lanes[2, 15] = int(TAP)
+        ev = ChartEvents(
+            chart_id="bpm_boundary",
+            lanes=lanes,
+            times_ms=np.array([0.0, 2400.0, 3000.0], dtype=np.float64),
+            beats=np.array([0.0, 4.0, 6.0], dtype=np.float64),
+            bpm_beats=np.array([0.0, 4.0], dtype=np.float64),
+            bpm_values=np.array([100.0, 200.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        units = build_atomic_units(ev, SegmentationConfig(rest_gap_ms=10000.0))
+        self.assertEqual(len(units), 2)
+        self.assertAlmostEqual(units[1].start_bpm_log_jump, math.log(2.0), places=6)
+
+        def _segment(idx: int, u0: int, u1: int) -> ChartSegment:
+            first, last = units[u0], units[u1 - 1]
+            dur_ms = last.end_ms - first.start_ms
+            return ChartSegment(
+                segment_index=idx,
+                unit_start=u0,
+                unit_end=u1,
+                start_beat=first.start_beat,
+                end_beat=last.end_beat,
+                start_ms=first.start_ms,
+                end_ms=last.end_ms,
+                n_events=sum(u.n_events for u in units[u0:u1]),
+                events_per_sec=0.0,
+                eff_bpm=60_000.0 * (last.end_beat - first.start_beat) / dur_ms,
+                has_hold=False,
+                is_rest=False,
+                split_reason="start",
+                boundary_score=0.0,
+                axis_deltas={},
+                start_event_idx=first.start_event_idx,
+                end_event_idx=last.end_event_idx,
+            )
+
+        split_sus = build_subunits(ev, [_segment(0, 0, 1), _segment(1, 1, 2)], units)
+        first_of_seg1 = [su for su in split_sus if su.segment_index == 1][0]
+        self.assertEqual(first_of_seg1.local_bpm_log_jump, 0.0)
+
+        merged_sus = build_subunits(ev, [_segment(0, 0, 2)], units)
+        second_in_seg = [su for su in merged_sus if su.segment_index == 0][1]
+        self.assertAlmostEqual(second_in_seg.local_bpm_log_jump, math.log(2.0), places=6)
+
+    def test_cross_subunit_transition_counts_destination_only(self) -> None:
+        times = np.array([0.0, 100.0, 200.0], dtype=np.float64)
+        onsets = np.zeros((3, 8), dtype=bool)
+        onsets[:, 1] = True
+        counts_from_one = _count_hand_transitions(times, onsets, destination_start=1)
+        self.assertEqual(int(counts_from_one[0]), 2)
+        counts_from_two = _count_hand_transitions(times, onsets, destination_start=2)
+        self.assertEqual(int(counts_from_two[0]), 1)
+        counts_from_three = _count_hand_transitions(times, onsets, destination_start=3)
+        self.assertEqual(int(counts_from_three[0]), 0)
+
+    def test_transition_thresholds_are_inclusive(self) -> None:
+        def _onset(*keys: int) -> np.ndarray:
+            row = np.zeros(8, dtype=bool)
+            for k in keys:
+                row[k] = True
+            return row
+
+        cases = (
+            (0, 180.0, _onset(1), _onset(1)),
+            (1, 150.0, _onset(0), _onset(1)),
+            (2, 180.0, _onset(0), _onset(0)),
+            (3, 120.0, _onset(0), _onset(0)),
+            (4, 250.0, _onset(0), _onset(4)),
+            (5, 160.0, _onset(2), _onset(3)),
+        )
+        for feature_idx, threshold, row_a, row_b in cases:
+            observed = []
+            for dt in (threshold - 0.001, threshold, threshold + 0.001):
+                onsets = np.stack((row_a, row_b), axis=0)
+                counts = _count_hand_transitions(
+                    np.array([0.0, dt], dtype=np.float64), onsets, destination_start=0
+                )
+                observed.append(int(counts[feature_idx]))
+            self.assertEqual(observed, [1, 1, 0], msg=f"feature={feature_idx}")
+
+    def test_transition_context_never_crosses_segment(self) -> None:
+        lanes = np.zeros((3, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 0] = int(TAP)  # 1P scratch in prior segment
+        lanes[1, 1] = int(TAP)  # 1P key1 near boundary
+        lanes[2, 1] = int(TAP)  # 1P key1 later in the same segment
+        ev = ChartEvents(
+            chart_id="context_boundary",
+            lanes=lanes,
+            times_ms=np.array([0.0, 100.0, 250.0], dtype=np.float64),
+            beats=np.array([0.0, 1.0, 1.5], dtype=np.float64),
+            bpm_beats=np.array([0.0], dtype=np.float64),
+            bpm_values=np.array([150.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+
+        def _su(segment_start: int) -> SubUnit:
+            return SubUnit(
+                subunit_index=0,
+                segment_index=1,
+                start_event_idx=1,
+                end_event_idx=3,
+                segment_start_event_idx=segment_start,
+                start_beat=1.0,
+                end_beat=2.0,
+                start_ms=100.0,
+                end_ms=400.0,
+                eff_bpm=150.0,
+                local_bpm_log_jump=0.0,
+                is_rest=False,
+                n_judged=2.0,
+                duration_s=0.3,
+                hcn_lane_s=0.0,
+                cn_lane_s=0.0,
+            )
+
+        idx_jack = EXPLICIT_DIFF_NAMES.index("jack_rate_1p")
+        idx_fast = EXPLICIT_DIFF_NAMES.index("fast_landing_rate_1p")
+        bounded = compute_subunit_explicit_features(ev, _su(1))
+        unbounded = compute_subunit_explicit_features(ev, _su(0))
+        self.assertAlmostEqual(float(bounded[idx_jack]), 1.0 / 0.3, places=5)
+        self.assertAlmostEqual(float(bounded[idx_fast]), 0.0, places=6)
+        self.assertGreater(float(unbounded[idx_fast]), 0.0)
+
+    def test_jack_and_scratch_ignore_intervening_other_keys(self) -> None:
+        times = np.array([0.0, 50.0, 100.0], dtype=np.float64)
+        jack_onsets = np.zeros((3, 8), dtype=bool)
+        jack_onsets[0, 1] = True
+        jack_onsets[1, 2] = True
+        jack_onsets[2, 1] = True
+        jack_counts = _count_hand_transitions(times, jack_onsets, destination_start=0)
+        self.assertEqual(int(jack_counts[0]), 1)
+
+        scr_onsets = np.zeros((3, 8), dtype=bool)
+        scr_onsets[0, 0] = True
+        scr_onsets[1, 2] = True
+        scr_onsets[2, 0] = True
+        scr_counts = _count_hand_transitions(times, scr_onsets, destination_start=0)
+        self.assertEqual(int(scr_counts[2]), 1)
+        self.assertEqual(int(scr_counts[3]), 1)
+
+    def test_ring_trill_requires_exclusive_two_three(self) -> None:
+        def _row(*keys: int) -> np.ndarray:
+            row = np.zeros(8, dtype=bool)
+            for k in keys:
+                row[k] = True
+            return row
+
+        cases = (
+            ((2,), (3,), 1),
+            ((3,), (2,), 1),
+            ((2,), (2, 3), 0),
+            ((2, 3), (3,), 0),
+            ((2, 5), (3,), 1),
+            ((0, 2), (3,), 1),
+        )
+        for keys_a, keys_b, expected in cases:
+            onsets = np.stack((_row(*keys_a), _row(*keys_b)), axis=0)
+            counts = _count_hand_transitions(
+                np.array([0.0, 100.0], dtype=np.float64), onsets, destination_start=0
+            )
+            self.assertEqual(int(counts[5]), expected, msg=f"{keys_a}->{keys_b}")
+
+    def test_wide_17_requires_both_outer_keys(self) -> None:
+        lanes = np.zeros((4, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = int(TAP)
+        lanes[0, 6] = int(TAP)
+        lanes[1, 2] = int(TAP)
+        lanes[1, 7] = int(TAP)
+        lanes[2, 1] = int(TAP)
+        lanes[2, 7] = int(TAP)
+        lanes[3, 1] = int(TAP)
+        lanes[3, 4] = int(TAP)
+        lanes[3, 7] = int(TAP)
+        ev = ChartEvents(
+            chart_id="wide17",
+            lanes=lanes,
+            times_ms=np.array([0.0, 500.0, 1000.0, 1500.0], dtype=np.float64),
+            beats=np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64),
+            bpm_beats=np.array([0.0], dtype=np.float64),
+            bpm_values=np.array([150.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        su = SubUnit(
+            subunit_index=0,
+            segment_index=0,
+            start_event_idx=0,
+            end_event_idx=4,
+            segment_start_event_idx=0,
+            start_beat=0.0,
+            end_beat=4.0,
+            start_ms=0.0,
+            end_ms=2000.0,
+            eff_bpm=150.0,
+            local_bpm_log_jump=0.0,
+            is_rest=False,
+            n_judged=9.0,
+            duration_s=2.0,
+            hcn_lane_s=0.0,
+            cn_lane_s=0.0,
+        )
+        feat = compute_subunit_explicit_features(ev, su)
+        idx = EXPLICIT_DIFF_NAMES.index("log_wide_17_1p")
+        self.assertAlmostEqual(float(feat[idx]), math.log1p(2.0 / 2.0), places=5)
+
+    def test_release_tap_counts_two_judgments_one_onset(self) -> None:
+        lanes = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+        lanes[0, 1] = int(HOLD_START)
+        lanes[1, 1] = int(HOLD_END)
+        lanes[1, 2] = int(TAP)
+        ev = ChartEvents(
+            chart_id="release_tap",
+            lanes=lanes,
+            times_ms=np.array([0.0, 100.0], dtype=np.float64),
+            beats=np.array([0.0, 0.25], dtype=np.float64),
+            bpm_beats=np.array([0.0], dtype=np.float64),
+            bpm_values=np.array([150.0], dtype=np.float64),
+            active_at_start=np.zeros(RAW_DP_LANES, dtype=np.uint8),
+        )
+        su = SubUnit(
+            subunit_index=0,
+            segment_index=0,
+            start_event_idx=1,
+            end_event_idx=2,
+            segment_start_event_idx=0,
+            start_beat=0.25,
+            end_beat=0.5,
+            start_ms=100.0,
+            end_ms=400.0,
+            eff_bpm=150.0,
+            local_bpm_log_jump=0.0,
+            is_rest=False,
+            n_judged=2.0,
+            duration_s=0.3,
+            hcn_lane_s=0.0,
+            cn_lane_s=0.0,
+        )
+        feat = compute_subunit_explicit_features(ev, su)
+        idx_judged = EXPLICIT_DIFF_NAMES.index("log_judged_rate_1p")
+        idx_groups = EXPLICIT_DIFF_NAMES.index("log_onset_group_rate")
+        self.assertAlmostEqual(float(feat[idx_judged]), math.log1p(2.0 / 0.3), places=5)
+        self.assertAlmostEqual(float(feat[idx_groups]), math.log1p(1.0 / 0.3), places=5)
 
 
 if __name__ == "__main__":

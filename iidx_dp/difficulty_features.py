@@ -32,9 +32,9 @@ from iidx_dp.corpus import (
     ChartEvents,
     Corpus,
     slice_events,
-    time_at_beat,
 )
-from iidx_dp.dp_masking import extract_dp_window
+from iidx_dp.beat_time import beat_and_bpm_at_times
+from iidx_dp.dp_masking import extract_dp_window, unmasked_dp_inputs
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import (
     DPReadoutCalibrator,
@@ -45,7 +45,7 @@ from iidx_dp.dp_segmentation import (
     AtomicUnit,
     ChartSegment,
     SegmentationConfig,
-    _safe_unmasked_dp,
+    build_atomic_units,
     extract_full_chart_sequences,
     segment_chart,
 )
@@ -102,6 +102,21 @@ EXPLICIT_DIFF_NAMES: tuple[str, ...] = (
     "opp_hold_tap_ratio",
     "signed_hand_balance",
     "abs_hand_imbalance",
+    # Scratch streams, jump landings, ring trills, wide-17 spans (40..53, log1p rates/counts)
+    "log_scr_stream_180_1p",
+    "log_scr_stream_180_2p",
+    "log_scr_fast_120_1p",
+    "log_scr_fast_120_2p",
+    "log_peak_1s_scr_1p",
+    "log_peak_1s_scr_2p",
+    "log_scr_with_key_1p",
+    "log_scr_with_key_2p",
+    "log_jump_scr_250_1p",
+    "log_jump_scr_250_2p",
+    "log_ring_trill_23_1p",
+    "log_ring_trill_23_2p",
+    "log_wide_17_1p",
+    "log_wide_17_2p",
 )
 EXPLICIT_DIFF_DIM: int = len(EXPLICIT_DIFF_NAMES)
 
@@ -121,6 +136,13 @@ EXPLICIT_PAIR_INDICES: tuple[tuple[int, int], ...] = (
     (25, 31),
     (26, 32),
     (27, 33),
+    (40, 41),
+    (42, 43),
+    (44, 45),
+    (46, 47),
+    (48, 49),
+    (50, 51),
+    (52, 53),
 )
 EXPLICIT_SIGNED_INDICES: tuple[int, ...] = (38,)
 
@@ -131,6 +153,9 @@ class SubUnit:
 
     subunit_index: int
     segment_index: int
+    start_event_idx: int
+    end_event_idx: int
+    segment_start_event_idx: int
     start_beat: float
     end_beat: float
     start_ms: float
@@ -175,6 +200,8 @@ class ChartDifficultyCache:
     cn_lane_s: np.ndarray  # (T,) float32
     is_rest: np.ndarray  # (T,) bool
     chart_total_judged: float
+    slow_read_log: np.ndarray | None = None  # (T,) float32: max(0, log(chart_bpm_max / eff_bpm))
+    no_rest_bpm_jump: np.ndarray | None = None  # (T,) float32: |Δlog BPM| >= 0.25 with <800ms gap
 
 
 def _sha256_file(path: Path) -> str:
@@ -183,28 +210,6 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def _beat_at_time(ev: ChartEvents, t_ms: float) -> float:
-    """Invert piecewise-linear `time_at_beat` monotonically for `t_ms >= 0`."""
-    if len(ev.bpm_beats) == 0:
-        return 0.0
-    t_cur = 0.0
-    b_cur = 0.0
-    for i in range(len(ev.bpm_beats)):
-        b_next = float(ev.bpm_beats[i + 1]) if i + 1 < len(ev.bpm_beats) else float("inf")
-        bpm = float(ev.bpm_values[i])
-        ms_per_beat = 60_000.0 / bpm
-        if i == 0 and float(ev.bpm_beats[0]) > 0.0:
-            # Handle leading segment before first bpm_beat using first BPM.
-            b_cur = 0.0
-        seg_beats = b_next - b_cur
-        seg_ms = seg_beats * ms_per_beat if math.isfinite(seg_beats) else float("inf")
-        if t_ms <= t_cur + seg_ms:
-            return b_cur + max(0.0, t_ms - t_cur) / ms_per_beat
-        t_cur += seg_ms
-        b_cur = b_next
-    return b_cur
 
 
 def _integrate_window_holds(
@@ -328,26 +333,23 @@ def build_subunits(
     if max_subunit_ms <= 0:
         raise ValueError("max_subunit_ms must be positive")
     subunits: list[SubUnit] = []
-    prev_eff_bpm: float | None = None
 
     for seg in segments:
         if seg.is_rest:
             dur_s = max((seg.end_ms - seg.start_ms) / 1000.0, 1e-3)
-            bpm_jump = (
-                abs(math.log(max(seg.eff_bpm, 1.0) / max(prev_eff_bpm, 1.0)))
-                if prev_eff_bpm is not None
-                else 0.0
-            )
             subunits.append(
                 SubUnit(
                     subunit_index=len(subunits),
                     segment_index=seg.segment_index,
+                    start_event_idx=int(seg.start_event_idx),
+                    end_event_idx=int(seg.end_event_idx),
+                    segment_start_event_idx=int(seg.start_event_idx),
                     start_beat=seg.start_beat,
                     end_beat=seg.end_beat,
                     start_ms=seg.start_ms,
                     end_ms=seg.end_ms,
                     eff_bpm=seg.eff_bpm,
-                    local_bpm_log_jump=float(bpm_jump),
+                    local_bpm_log_jump=0.0,
                     is_rest=True,
                     n_judged=0.0,
                     duration_s=float(dur_s),
@@ -355,46 +357,95 @@ def build_subunits(
                     cn_lane_s=0.0,
                 )
             )
-            prev_eff_bpm = seg.eff_bpm
             continue
 
+        # Segment-local BPM-jump tracking: never inherit across a segment boundary.
+        prev_eff_bpm: float | None = None
+        prev_active = False
+        seg_su_count = 0
         for u in units[seg.unit_start : seg.unit_end]:
             u_dur = max(u.end_ms - u.start_ms, 1e-3)
             n_parts = max(1, int(math.ceil(u_dur / max_subunit_ms)))
             for p in range(n_parts):
-                t0 = u.start_ms + (u_dur * p) / n_parts
-                t1 = u.end_ms if p == n_parts - 1 else u.start_ms + (u_dur * (p + 1)) / n_parts
-                if n_parts == 1:
-                    b0, b1 = u.start_beat, u.end_beat
+                if p == 0:
+                    su_start_ms = float(u.start_ms)
+                    su_start_ev = int(u.start_event_idx)
+                    b0 = float(u.start_beat)
                 else:
-                    b0 = u.start_beat if p == 0 else _beat_at_time(ev, t0)
-                    b1 = u.end_beat if p == n_parts - 1 else _beat_at_time(ev, t1)
-                dur_s = max((t1 - t0) / 1000.0, 1e-3)
-                eff_bpm = 60_000.0 * max(b1 - b0, 1e-6) / max(t1 - t0, 1e-3)
-                lo = int(np.searchsorted(ev.times_ms, t0, side="left"))
-                hi = int(np.searchsorted(ev.times_ms, t1, side="left"))
-                sub_ev = slice_events(ev, lo, hi)
+                    t_split = float(u.start_ms + (u_dur * p) / n_parts)
+                    su_start_ms = t_split
+                    su_start_ev = int(np.searchsorted(ev.times_ms, t_split, side="left"))
+                    b0 = float(
+                        beat_and_bpm_at_times(
+                            ev.bpm_beats,
+                            ev.bpm_values,
+                            np.array([t_split], dtype=np.float64),
+                        )[0][0]
+                    )
+                if p == n_parts - 1:
+                    su_end_ms = float(u.end_ms)
+                    su_end_ev = int(u.end_event_idx)
+                    b1 = float(u.end_beat)
+                else:
+                    t_split = float(u.start_ms + (u_dur * (p + 1)) / n_parts)
+                    su_end_ms = t_split
+                    su_end_ev = int(np.searchsorted(ev.times_ms, t_split, side="left"))
+                    b1 = float(
+                        beat_and_bpm_at_times(
+                            ev.bpm_beats,
+                            ev.bpm_values,
+                            np.array([t_split], dtype=np.float64),
+                        )[0][0]
+                    )
+                dur_s = max((su_end_ms - su_start_ms) / 1000.0, 1e-3)
+                eff_bpm = 60_000.0 * max(b1 - b0, 1e-6) / max(su_end_ms - su_start_ms, 1e-3)
+                sub_ev = slice_events(ev, su_start_ev, su_end_ev)
                 _, _, total_j = _count_judged_events(sub_ev.lanes)
-                cn_s, hcn_s, scr_s, _, _ = _integrate_window_holds(sub_ev, t0, t1)
+                cn_s, hcn_s, scr_s, _, _ = _integrate_window_holds(
+                    sub_ev, su_start_ms, su_end_ms
+                )
                 hcn_total = float(hcn_s.sum())
                 cn_total = float(cn_s.sum())
                 scr_total = float(scr_s.sum())
                 is_rest = (total_j == 0.0) and (hcn_total == 0.0) and (cn_total == 0.0) and (scr_total == 0.0)
 
-                jump_from_prev = (
-                    abs(math.log(max(eff_bpm, 1.0) / max(prev_eff_bpm, 1.0)))
-                    if prev_eff_bpm is not None
-                    else 0.0
-                )
-                local_jump = max(jump_from_prev, u.start_bpm_log_jump if p == 0 else 0.0)
+                if is_rest:
+                    local_jump = 0.0
+                elif seg_su_count == 0:
+                    local_jump = 0.0
+                else:
+                    jump_prev = (
+                        abs(math.log(eff_bpm / prev_eff_bpm))
+                        if prev_active and prev_eff_bpm is not None and prev_eff_bpm > 0
+                        else 0.0
+                    )
+                    jump_boundary = 0.0
+                    if b0 > seg.start_beat:
+                        for j in range(1, len(ev.bpm_beats)):
+                            if math.isclose(
+                                float(ev.bpm_beats[j]),
+                                b0,
+                                abs_tol=1e-9,
+                                rel_tol=0.0,
+                            ):
+                                bpm_before = float(ev.bpm_values[j - 1])
+                                bpm_after = float(ev.bpm_values[j])
+                                jump_boundary = max(
+                                    jump_boundary,
+                                    abs(math.log(bpm_after / bpm_before)),
+                                )
+                    local_jump = max(jump_prev, jump_boundary)
                 subunits.append(
                     SubUnit(
                         subunit_index=len(subunits),
                         segment_index=seg.segment_index,
+                        start_event_idx=su_start_ev,
+                        end_event_idx=su_end_ev,
+                        segment_start_event_idx=int(seg.start_event_idx),
                         start_beat=float(b0),
                         end_beat=float(b1),
-                        start_ms=float(t0),
-                        end_ms=float(t1),
+                        start_ms=float(su_start_ms),
+                        end_ms=float(su_end_ms),
                         eff_bpm=float(eff_bpm),
                         local_bpm_log_jump=float(local_jump),
                         is_rest=is_rest,
@@ -405,8 +456,94 @@ def build_subunits(
                     )
                 )
                 prev_eff_bpm = eff_bpm
+                prev_active = not is_rest
+                seg_su_count += 1
 
     return subunits
+
+
+def _count_hand_transitions(
+    times_ms: np.ndarray,
+    onsets: np.ndarray,
+    destination_start: int,
+) -> np.ndarray:
+    """Count canonical-hand transitions landing in `[destination_start, L)`.
+
+    Returns `(n_jacks, n_fast_landings, n_scr_180, n_scr_120, n_jump_250, n_ring_23)`
+    with `(6,) int64`. Only positive-duration transitions within each rule's
+    inclusive threshold are counted; source rows may precede `destination_start`
+    so transitions crossing sub-unit boundaries are captured.
+    """
+    times = np.asarray(times_ms, dtype=np.float64)
+    onset_mask = np.asarray(onsets, dtype=bool)
+    n_rows = len(times)
+    counts = np.zeros(6, dtype=np.int64)
+
+    def _in_window(dt: float, threshold: float) -> bool:
+        return dt > 0.0 and (
+            dt <= threshold
+            or math.isclose(dt, threshold, abs_tol=1e-9, rel_tol=0.0)
+        )
+
+    # Same-key jacks (<=180 ms): consecutive onsets of each key, ignoring other keys.
+    n_jacks = 0
+    for k in range(1, 8):
+        k_rows = np.flatnonzero(onset_mask[:, k])
+        for idx in range(1, len(k_rows)):
+            rb = int(k_rows[idx])
+            if rb < destination_start:
+                continue
+            dt = float(times[rb] - times[int(k_rows[idx - 1])])
+            if _in_window(dt, 180.0):
+                n_jacks += 1
+    counts[0] = n_jacks
+
+    # Consecutive scratch onsets, ignoring intervening key rows.
+    scr_rows = np.flatnonzero(onset_mask[:, 0])
+    n_scr_180 = 0
+    n_scr_120 = 0
+    for idx in range(1, len(scr_rows)):
+        rb = int(scr_rows[idx])
+        if rb < destination_start:
+            continue
+        dt = float(times[rb] - times[int(scr_rows[idx - 1])])
+        if _in_window(dt, 180.0):
+            n_scr_180 += 1
+        if _in_window(dt, 120.0):
+            n_scr_120 += 1
+    counts[2] = n_scr_180
+    counts[3] = n_scr_120
+
+    active_rows = np.flatnonzero(onset_mask.any(axis=1))
+    has_scr = onset_mask[:, 0]
+    has_key = onset_mask[:, 1:].any(axis=1)
+    has_far47 = onset_mask[:, 4:].any(axis=1)
+    n_fast_landings = 0
+    n_jump_250 = 0
+    n_ring_23 = 0
+    for idx in range(1, len(active_rows)):
+        ra = int(active_rows[idx - 1])
+        rb = int(active_rows[idx])
+        if rb < destination_start:
+            continue
+        dt = float(times[rb] - times[ra])
+        if dt <= 0.0:
+            continue
+        if _in_window(dt, 150.0):
+            if (has_scr[ra] and has_key[rb]) or (has_key[ra] and has_scr[rb]):
+                n_fast_landings += 1
+        if _in_window(dt, 250.0):
+            if (has_scr[ra] and has_far47[rb]) or (has_far47[ra] and has_scr[rb]):
+                n_jump_250 += 1
+        if _in_window(dt, 160.0):
+            a2, a3 = bool(onset_mask[ra, 2]), bool(onset_mask[ra, 3])
+            b2, b3 = bool(onset_mask[rb, 2]), bool(onset_mask[rb, 3])
+            if (a2 != a3) and (b2 != b3) and (a2 != b2):
+                n_ring_23 += 1
+    counts[1] = n_fast_landings
+    counts[4] = n_jump_250
+    counts[5] = n_ring_23
+    return counts
 
 
 def _per_hand_pattern_and_hold_features(
@@ -418,14 +555,17 @@ def _per_hand_pattern_and_hold_features(
     scr_s_raw: np.ndarray,
     any_key_kind_s: np.ndarray,
     any_hold_raw: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Return `(pattern_6, hold_6, active_times_ms, judged_count)` for one canonical hand."""
+    *,
+    transition_counts: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Return `(pattern_6, hold_6, extra_7, active_times_ms, judged_count)` for one canonical hand."""
     cols = HAND_COLUMNS[side]
     h_lanes = sub_ev.lanes[:, cols]  # (N, 8) canonical: 0=S, 1..7=K1..K7
     cn_s = cn_s_raw[cols]
     hcn_s = hcn_s_raw[cols]
     scr_s = scr_s_raw[cols]
     any_hold = any_hold_raw[:, cols]
+    rate_duration_s = max(dur_s, 0.25)
 
     taps = (h_lanes & int(TAP)) != 0
     hs = (h_lanes & int(HOLD_START)) != 0
@@ -444,27 +584,8 @@ def _per_hand_pattern_and_hold_features(
         mean_chord = float(all_counts.mean())
         heavy_chord_rate = float((key_counts >= 3).sum()) / dur_s
 
-        # Same-key jack rate (<= 180 ms) across keys 1..7.
-        n_jacks = 0
-        for k in range(1, 8):
-            k_rows = np.flatnonzero(onsets[:, k])
-            if len(k_rows) > 1:
-                dts = np.diff(times[k_rows])
-                n_jacks += int((dts <= 180.0 + 1e-6).sum())
-        jack_rate = n_jacks / dur_s
-
-        # Fast key <-> scratch landing transitions (<= 150 ms).
-        has_scr = onsets[onset_rows, 0]
-        has_key = key_counts > 0
-        n_landings = 0
-        for a, b in zip(range(n_onset_rows - 1), range(1, n_onset_rows)):
-            dt = float(times[onset_rows[b]] - times[onset_rows[a]])
-            if dt <= 150.0 + 1e-6:
-                if (has_scr[a] and has_key[b]) or (has_key[a] and has_scr[b]):
-                    n_landings += 1
-        fast_landing_rate = n_landings / dur_s
-
         # Muri scratch: simultaneous S + any canonical key 4..7.
+        has_scr = onsets[onset_rows, 0]
         muri = has_scr & onsets[onset_rows, 4:].any(axis=1)
         muri_rate = float(muri.sum()) / dur_s
 
@@ -473,10 +594,50 @@ def _per_hand_pattern_and_hold_features(
         c567 = onsets[onset_rows, 5] & onsets[onset_rows, 6] & onsets[onset_rows, 7]
         conflict_rate = float((c23 | c567).sum()) / dur_s
     else:
-        mean_chord = heavy_chord_rate = jack_rate = fast_landing_rate = muri_rate = conflict_rate = 0.0
+        mean_chord = heavy_chord_rate = muri_rate = conflict_rate = 0.0
+
+    n_jacks = int(transition_counts[0])
+    n_landings = int(transition_counts[1])
+    jack_rate = n_jacks / rate_duration_s
+    fast_landing_rate = n_landings / rate_duration_s
 
     pattern_6 = np.array(
         [mean_chord, heavy_chord_rate, jack_rate, fast_landing_rate, muri_rate, conflict_rate],
+        dtype=np.float32,
+    )
+
+    # Extended mechanical features (7 per hand, log1p-compressed rates/counts):
+    # scratch streams (<=180ms, <=120ms), peak 1s scratches, scratch+key combos,
+    # far jump landings (S <-> canonical 4..7 <=250ms), ring-finger trills (2 <-> 3 <=160ms),
+    # and wide chord spans requiring both outer keys (1+7).
+    scr_rows = np.flatnonzero(onsets[:, 0])
+    n_scr_180 = int(transition_counts[2])
+    n_scr_120 = int(transition_counts[3])
+    peak_1s_scr = 0.0
+    if len(scr_rows) > 1:
+        peak_1s_scr = _peak_1s_judged(times[scr_rows], np.ones(len(scr_rows), dtype=np.int32))
+    elif len(scr_rows) == 1:
+        peak_1s_scr = 1.0
+
+    n_jump_250 = int(transition_counts[4])
+    n_ring_23 = int(transition_counts[5])
+    n_scr_key = 0
+    n_wide_17 = 0
+    if n_onset_rows > 0:
+        has_key = onsets[onset_rows, 1:].any(axis=1)
+        n_scr_key = int((has_scr & has_key).sum())
+        n_wide_17 = int((onsets[:, 1] & onsets[:, 7]).sum())
+
+    extra_7 = np.array(
+        [
+            math.log1p(n_scr_180 / rate_duration_s),
+            math.log1p(n_scr_120 / rate_duration_s),
+            math.log1p(peak_1s_scr),
+            math.log1p(n_scr_key / rate_duration_s),
+            math.log1p(n_jump_250 / rate_duration_s),
+            math.log1p(n_ring_23 / rate_duration_s),
+            math.log1p(n_wide_17 / rate_duration_s),
+        ],
         dtype=np.float32,
     )
 
@@ -510,25 +671,56 @@ def _per_hand_pattern_and_hold_features(
         dtype=np.float32,
     )
     active_rows = np.flatnonzero(judged_per_row > 0)
-    return pattern_6, hold_6, times[active_rows], total_judged
+    return pattern_6, hold_6, extra_7, times[active_rows], total_judged
 
 
 def compute_subunit_explicit_features(ev: ChartEvents, su: SubUnit) -> np.ndarray:
-    """Compute strictly local 40-dim explicit physical difficulty vector for one `SubUnit`."""
+    """Compute strictly local 54-dim explicit physical difficulty vector for one `SubUnit`."""
     if su.is_rest:
         return np.zeros(EXPLICIT_DIFF_DIM, dtype=np.float32)
 
     dur_s = max(su.duration_s, 0.25)
-    lo = int(np.searchsorted(ev.times_ms, su.start_ms, side="left"))
-    hi = int(np.searchsorted(ev.times_ms, su.end_ms, side="left"))
-    sub_ev = slice_events(ev, lo, hi)
+    sub_ev = slice_events(ev, su.start_event_idx, su.end_event_idx)
     cn_s, hcn_s, scr_s, any_key_kind_s, any_hold = _integrate_window_holds(sub_ev, su.start_ms, su.end_ms)
 
-    pat_1p, hold_1p, t_1p, j1 = _per_hand_pattern_and_hold_features(
-        sub_ev, 0, dur_s, cn_s, hcn_s, scr_s, any_key_kind_s, any_hold
+    # Preceding context is bounded by the parent segment and only feeds transitions.
+    context_lo = max(
+        su.segment_start_event_idx,
+        int(np.searchsorted(ev.times_ms, su.start_ms - (250.0 + 1e-9), side="left")),
     )
-    pat_2p, hold_2p, t_2p, j2 = _per_hand_pattern_and_hold_features(
-        sub_ev, 1, dur_s, cn_s, hcn_s, scr_s, any_key_kind_s, any_hold
+    context_hi = su.end_event_idx
+    destination_start = su.start_event_idx - context_lo
+    ctx_times = ev.times_ms[context_lo:context_hi]
+    transition_counts = []
+    for side in (0, 1):
+        cols = HAND_COLUMNS[side]
+        ctx_lanes = ev.lanes[context_lo:context_hi, cols]
+        ctx_onsets = (ctx_lanes & (TAP | HOLD_START)) != 0
+        transition_counts.append(
+            _count_hand_transitions(ctx_times, ctx_onsets, destination_start)
+        )
+
+    pat_1p, hold_1p, ext_1p, t_1p, j1 = _per_hand_pattern_and_hold_features(
+        sub_ev,
+        0,
+        dur_s,
+        cn_s,
+        hcn_s,
+        scr_s,
+        any_key_kind_s,
+        any_hold,
+        transition_counts=transition_counts[0],
+    )
+    pat_2p, hold_2p, ext_2p, t_2p, j2 = _per_hand_pattern_and_hold_features(
+        sub_ev,
+        1,
+        dur_s,
+        cn_s,
+        hcn_s,
+        scr_s,
+        any_key_kind_s,
+        any_hold,
+        transition_counts=transition_counts[1],
     )
     j_tot = j1 + j2
 
@@ -616,9 +808,115 @@ def compute_subunit_explicit_features(ev: ChartEvents, su: SubUnit) -> np.ndarra
         [sync_ratio, zure_ratio, async_ratio, opp_hold_ratio, signed_bal, abs_imbal],
         dtype=np.float32,
     )
-    out = np.concatenate((density_7, speed_3, pat_1p, pat_2p, hold_1p, hold_2p, coord_6))
+    # Interleave 7 paired (1P, 2P) extended mechanical features -> 14 dims (indices 40..53).
+    extra_14 = np.empty(14, dtype=np.float32)
+    extra_14[0::2] = ext_1p
+    extra_14[1::2] = ext_2p
+    out = np.concatenate((density_7, speed_3, pat_1p, pat_2p, hold_1p, hold_2p, coord_6, extra_14))
     assert out.shape == (EXPLICIT_DIFF_DIM,)
     return out
+
+
+def compute_chart_soflan_metadata(
+    ev: ChartEvents,
+    start_beats: np.ndarray,
+    end_beats: np.ndarray,
+    start_ms: np.ndarray,
+    end_ms: np.ndarray,
+    is_rest: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute chart-level soflan reading metadata per sub-unit for the gauge simulator.
+
+    Returns `(slow_read_log, no_rest_bpm_jump)` each `(T,)` float32:
+    - `slow_read_log`: `max(0, log(bpm_max_chart / eff_bpm))` on active units
+      (0 on constant-BPM charts and rest units).
+    - `no_rest_bpm_jump`: max `|log(bpm_new / bpm_old)| >= 0.25` entering/inside a
+      sub-unit with preceding note gap `< 800 ms` (no gear-change window).
+    """
+    sb = np.asarray(start_beats, dtype=np.float64)
+    eb = np.asarray(end_beats, dtype=np.float64)
+    sm = np.asarray(start_ms, dtype=np.float64)
+    em = np.asarray(end_ms, dtype=np.float64)
+    ir = np.asarray(is_rest, dtype=bool)
+    if (
+        sb.ndim != 1
+        or eb.ndim != 1
+        or sm.ndim != 1
+        or em.ndim != 1
+        or ir.ndim != 1
+        or not (len(sb) == len(eb) == len(sm) == len(em) == len(ir))
+    ):
+        raise ValueError("Invalid soflan metadata shapes")
+    n = len(sb)
+
+    for i in range(n):
+        if not (
+            math.isfinite(float(sb[i]))
+            and math.isfinite(float(eb[i]))
+            and math.isfinite(float(sm[i]))
+            and math.isfinite(float(em[i]))
+        ):
+            raise ValueError("Invalid soflan unit boundaries")
+        if not (float(em[i]) > float(sm[i])):
+            raise ValueError("Invalid soflan unit boundaries")
+        if not (float(eb[i]) >= float(sb[i])):
+            raise ValueError("Invalid soflan unit boundaries")
+        if i > 0 and (
+            float(sm[i]) < float(sm[i - 1])
+            or float(sb[i]) < float(sb[i - 1])
+        ):
+            raise ValueError("Invalid soflan unit boundaries")
+
+    slow_read = np.zeros(n, dtype=np.float32)
+    no_rest_jump = np.zeros(n, dtype=np.float32)
+    if n == 0 or len(ev.bpm_values) <= 1:
+        return slow_read, no_rest_jump
+
+    bpm_max = float(np.max(ev.bpm_values))
+    for i in range(n):
+        if bool(ir[i]):
+            continue
+        dur_ms = float(em[i]) - float(sm[i])
+        eff_bpm = 60_000.0 * (float(eb[i]) - float(sb[i])) / dur_ms
+        if eff_bpm <= 0.0:
+            ratio = float("inf")
+        else:
+            ratio = bpm_max / eff_bpm
+        if ratio > 1.02 and not math.isclose(ratio, 1.02, rel_tol=1e-12, abs_tol=0.0):
+            slow_read[i] = float(math.log(ratio))
+
+    judged_rows = np.flatnonzero(
+        ((ev.lanes & (TAP | HOLD_START | HOLD_END)) != 0).any(axis=1)
+    )
+    if len(judged_rows) >= 2:
+        judged_beats = ev.beats[judged_rows]
+        judged_ms = ev.times_ms[judged_rows]
+        bpms = ev.bpm_values
+        for j_idx in range(len(bpms) - 1):
+            jump = abs(
+                math.log(
+                    float(bpms[j_idx + 1]) / max(float(bpms[j_idx]), 1e-3)
+                )
+            )
+            if jump < 0.25:
+                continue
+            b_chg = float(ev.bpm_beats[j_idx + 1])
+            pos = int(np.searchsorted(judged_beats, b_chg, side="left"))
+            if not (0 < pos < len(judged_rows)):
+                continue
+            gap_ms = float(judged_ms[pos] - judged_ms[pos - 1])
+            if gap_ms < 800.0:
+                next_ms = float(judged_ms[pos])
+                target = int(np.searchsorted(em, next_ms, side="right"))
+                if not (
+                    0 <= target < n
+                    and float(sm[target]) <= next_ms < float(em[target])
+                ):
+                    raise ValueError("Invalid soflan unit boundaries")
+                if bool(ir[target]):
+                    raise ValueError("Soflan target is not an active subunit")
+                no_rest_jump[target] = max(no_rest_jump[target], float(jump))
+    return slow_read, no_rest_jump
 
 
 def _pool_mean_std(seq: np.ndarray, width: int) -> np.ndarray:
@@ -672,7 +970,7 @@ def extract_chart_difficulty_features(
 
     direct_segs: list[ChartSegment] = []
     direct_rows = []
-    direct_times: list[tuple[np.ndarray, np.ndarray]] = []
+    direct_raw_indices: list[tuple[np.ndarray, np.ndarray]] = []
     long_segs: list[ChartSegment] = []
 
     for seg in segments:
@@ -681,33 +979,33 @@ def extract_chart_difficulty_features(
         if seg.duration_ms <= seg_cfg.window_ms + 1e-6:
             c1, c2 = extract_dp_window(ev, seg.start_ms, seg.end_ms)
             try:
-                dp_in = _safe_unmasked_dp(c1, c2)
+                dp_in = unmasked_dp_inputs(c1, c2)
             except TiedTimestampError:
                 continue
-            # Use exact original float64 event timestamps (never float32 HandCrop.times_ms)
-            # so learned feature pooling aligns 1:1 with explicit features and metadata.
-            seg_lo = int(np.searchsorted(ev.times_ms, seg.start_ms, side="left"))
-            seg_hi = int(np.searchsorted(ev.times_ms, seg.end_ms, side="left"))
+            # Raw event indices of each hand's non-empty rows inside the segment;
+            # matches extract_hand's active rows and extract_full_chart_sequences.
+            seg_lo = int(seg.start_event_idx)
+            seg_hi = int(seg.end_event_idx)
             act_1p = (
                 (ev.lanes[seg_lo:seg_hi, HAND_COLUMNS[0]] & (TAP | HOLD_START | HOLD_END)) != 0
             ).any(axis=1)
             act_2p = (
                 (ev.lanes[seg_lo:seg_hi, HAND_COLUMNS[1]] & (TAP | HOLD_START | HOLD_END)) != 0
             ).any(axis=1)
-            t1_exact = ev.times_ms[seg_lo:seg_hi][act_1p]
-            t2_exact = ev.times_ms[seg_lo:seg_hi][act_2p]
-            if len(t1_exact) != len(c1.taps) or len(t2_exact) != len(c2.taps):
+            raw_1p = np.flatnonzero(act_1p).astype(np.int64) + seg_lo
+            raw_2p = np.flatnonzero(act_2p).astype(np.int64) + seg_lo
+            if len(raw_1p) != len(c1.taps) or len(raw_2p) != len(c2.taps):
                 raise RuntimeError("Direct segment exact-timestamp alignment mismatch")
             direct_segs.append(seg)
             direct_rows.append(dp_in)
-            direct_times.append((t1_exact, t2_exact))
+            direct_raw_indices.append((raw_1p, raw_2p))
         else:
             long_segs.append(seg)
 
     def _fill_segment_subunits(
         seg_idx: int,
-        t1: np.ndarray,
-        t2: np.ndarray,
+        raw_1p: np.ndarray,
+        raw_2p: np.ndarray,
         sh1: np.ndarray,
         sh2: np.ndarray,
         sd1: np.ndarray,
@@ -717,10 +1015,10 @@ def extract_chart_difficulty_features(
             su = subunits[su_idx]
             if su.is_rest:
                 continue
-            a1 = int(np.searchsorted(t1, su.start_ms, side="left"))
-            b1 = int(np.searchsorted(t1, su.end_ms, side="left"))
-            a2 = int(np.searchsorted(t2, su.start_ms, side="left"))
-            b2 = int(np.searchsorted(t2, su.end_ms, side="left"))
+            a1 = int(np.searchsorted(raw_1p, su.start_event_idx, side="left"))
+            b1 = int(np.searchsorted(raw_1p, su.end_event_idx, side="left"))
+            a2 = int(np.searchsorted(raw_2p, su.start_event_idx, side="left"))
+            b2 = int(np.searchsorted(raw_2p, su.end_event_idx, side="left"))
             if b1 > a1:
                 has_1p[su_idx] = True
                 h_1p[su_idx] = sh1[a1:b1].mean(axis=0)
@@ -734,10 +1032,12 @@ def extract_chart_difficulty_features(
         hand_pairs, coord_pairs = extract_dp_sequences(
             model, direct_rows, coord_layer=calibrator.coord_layer, batch_size=batch_size
         )
-        for seg, (t1, t2), (sh1, sh2), (sd1, sd2) in zip(
-            direct_segs, direct_times, hand_pairs, coord_pairs
+        for seg, (raw_1p, raw_2p), (sh1, sh2), (sd1, sd2) in zip(
+            direct_segs, direct_raw_indices, hand_pairs, coord_pairs
         ):
-            _fill_segment_subunits(seg.segment_index, t1, t2, sh1, sh2, sd1, sd2)
+            _fill_segment_subunits(
+                seg.segment_index, raw_1p, raw_2p, sh1, sh2, sd1, sd2
+            )
 
     for seg in long_segs:
         seqs = extract_full_chart_sequences(
@@ -752,8 +1052,8 @@ def extract_chart_difficulty_features(
         )
         _fill_segment_subunits(
             seg.segment_index,
-            seqs.times_1p,
-            seqs.times_2p,
+            seqs.raw_idx_1p,
+            seqs.raw_idx_2p,
             seqs.hand_1p,
             seqs.hand_2p,
             seqs.coord_1p,
@@ -779,6 +1079,14 @@ def extract_chart_difficulty_features(
         k: float(v) if v is not None and np.isfinite(v) else float("nan")
         for k, v in (labels or {}).items()
     }
+    su_start_ms = np.array([su.start_ms for su in subunits], dtype=np.float64)
+    su_end_ms = np.array([su.end_ms for su in subunits], dtype=np.float64)
+    su_start_beat = np.array([su.start_beat for su in subunits], dtype=np.float64)
+    su_end_beat = np.array([su.end_beat for su in subunits], dtype=np.float64)
+    is_rest_arr = np.array([su.is_rest for su in subunits], dtype=bool)
+    slow_read_arr, no_rest_jump_arr = compute_chart_soflan_metadata(
+        ev, su_start_beat, su_end_beat, su_start_ms, su_end_ms, is_rest_arr
+    )
     return ChartDifficultyCache(
         chart_idx=int(chart_idx),
         chart_id=ev.chart_id,
@@ -790,10 +1098,10 @@ def extract_chart_difficulty_features(
         labels=clean_labels,
         segments=seg_dicts,
         subunit_segment_idx=np.array([su.segment_index for su in subunits], dtype=np.int32),
-        subunit_start_ms=np.array([su.start_ms for su in subunits], dtype=np.float32),
-        subunit_end_ms=np.array([su.end_ms for su in subunits], dtype=np.float32),
-        subunit_start_beat=np.array([su.start_beat for su in subunits], dtype=np.float32),
-        subunit_end_beat=np.array([su.end_beat for su in subunits], dtype=np.float32),
+        subunit_start_ms=su_start_ms,
+        subunit_end_ms=su_end_ms,
+        subunit_start_beat=su_start_beat,
+        subunit_end_beat=su_end_beat,
         h_1p=h_1p,
         h_2p=h_2p,
         d_1p=d_1p,
@@ -805,8 +1113,10 @@ def extract_chart_difficulty_features(
         duration_s=np.array([su.duration_s for su in subunits], dtype=np.float32),
         hcn_lane_s=np.array([su.hcn_lane_s for su in subunits], dtype=np.float32),
         cn_lane_s=np.array([su.cn_lane_s for su in subunits], dtype=np.float32),
-        is_rest=np.array([su.is_rest for su in subunits], dtype=bool),
+        is_rest=is_rest_arr,
         chart_total_judged=float(n_judged_arr.sum()),
+        slow_read_log=slow_read_arr,
+        no_rest_bpm_jump=no_rest_jump_arr,
     )
 
 
@@ -831,14 +1141,25 @@ def save_feature_cache(
             return np.zeros((0,), dtype=dtype)
         return np.concatenate([getattr(ch, name) for ch in charts], axis=0).astype(dtype, copy=False)
 
+    def _cat_opt(name: str, dtype: np.dtype) -> np.ndarray:
+        if not charts:
+            return np.zeros((0,), dtype=dtype)
+        parts = [
+            getattr(ch, name)
+            if getattr(ch, name) is not None
+            else np.zeros(len(ch.n_judged), dtype=dtype)
+            for ch in charts
+        ]
+        return np.concatenate(parts, axis=0).astype(dtype, copy=False)
+
     np.savez_compressed(
         out / "features.npz",
         offsets=offsets,
         subunit_segment_idx=_cat("subunit_segment_idx", np.int32),
-        subunit_start_ms=_cat("subunit_start_ms", np.float32),
-        subunit_end_ms=_cat("subunit_end_ms", np.float32),
-        subunit_start_beat=_cat("subunit_start_beat", np.float32),
-        subunit_end_beat=_cat("subunit_end_beat", np.float32),
+        subunit_start_ms=_cat("subunit_start_ms", np.float64),
+        subunit_end_ms=_cat("subunit_end_ms", np.float64),
+        subunit_start_beat=_cat("subunit_start_beat", np.float64),
+        subunit_end_beat=_cat("subunit_end_beat", np.float64),
         h_1p=_cat("h_1p", np.float32),
         h_2p=_cat("h_2p", np.float32),
         d_1p=_cat("d_1p", np.float32),
@@ -851,6 +1172,8 @@ def save_feature_cache(
         hcn_lane_s=_cat("hcn_lane_s", np.float32),
         cn_lane_s=_cat("cn_lane_s", np.float32),
         is_rest=_cat("is_rest", bool),
+        slow_read_log=_cat_opt("slow_read_log", np.float32),
+        no_rest_bpm_jump=_cat_opt("no_rest_bpm_jump", np.float32),
     )
 
     chart_meta = [
@@ -927,9 +1250,110 @@ def load_feature_cache(cache_dir: str | Path) -> tuple[list[ChartDifficultyCache
                 cn_lane_s=data["cn_lane_s"][lo:hi],
                 is_rest=data["is_rest"][lo:hi],
                 chart_total_judged=float(m["chart_total_judged"]),
+                slow_read_log=data["slow_read_log"][lo:hi] if "slow_read_log" in data else None,
+                no_rest_bpm_jump=data["no_rest_bpm_jump"][lo:hi] if "no_rest_bpm_jump" in data else None,
             )
         )
     return charts, {k: v for k, v in meta.items() if k != "charts"}
+
+
+def refresh_explicit_cache(
+    old_cache_dir: str | Path,
+    corpus_dir: str | Path,
+    output_dir: str | Path,
+) -> Path:
+    """Recompute explicit features & soflan metadata onto an existing backbone cache using exact float64 boundaries."""
+    old_charts, old_meta = load_feature_cache(old_cache_dir)
+    corpus = Corpus.open(corpus_dir, allow_test=False)
+    if old_meta.get("corpus_fingerprint") and old_meta["corpus_fingerprint"] != corpus.fingerprint:
+        raise ValueError("Old cache corpus_fingerprint does not match corpus_dir")
+
+    seg_cfg = SegmentationConfig(**old_meta["seg_config"]) if "seg_config" in old_meta else SegmentationConfig()
+    max_su_ms = float(old_meta.get("max_subunit_ms", DEFAULT_MAX_SUBUNIT_MS))
+
+    refreshed: list[ChartDifficultyCache] = []
+    for ch in old_charts:
+        ev = corpus.events(ch.chart_idx)
+        units = build_atomic_units(ev, cfg=seg_cfg)
+        u_starts = np.array([u.start_beat for u in units], dtype=np.float64)
+        u_ends = np.array([u.end_beat for u in units], dtype=np.float64)
+        rebuilt_segs: list[ChartSegment] = []
+        for sd in ch.segments:
+            if sd["is_rest"]:
+                u0 = u1 = 0
+            else:
+                u0 = int(np.argmin(np.abs(u_starts - sd["start_beat"])))
+                u1 = int(np.argmin(np.abs(u_ends - sd["end_beat"]))) + 1
+            rebuilt_segs.append(
+                ChartSegment(
+                    segment_index=int(sd["segment_index"]),
+                    start_beat=float(sd["start_beat"]),
+                    end_beat=float(sd["end_beat"]),
+                    start_ms=float(sd["start_ms"]),
+                    end_ms=float(sd["end_ms"]),
+                    unit_start=u0,
+                    unit_end=u1,
+                    is_rest=bool(sd["is_rest"]),
+                    split_reason=str(sd["split_reason"]),
+                    eff_bpm=float(sd["eff_bpm"]),
+                    n_events=int(sd["n_events"]),
+                    events_per_sec=0.0,
+                    has_hold=False,
+                    boundary_score=0.0,
+                    axis_deltas={},
+                )
+            )
+        subunits = build_subunits(ev, rebuilt_segs, units, max_subunit_ms=max_su_ms)
+        if len(subunits) != len(ch.n_judged):
+            raise RuntimeError(
+                f"Subunit count mismatch during cache refresh for {ch.chart_id}: "
+                f"{len(subunits)} != {len(ch.n_judged)}"
+            )
+        new_exp = np.stack(
+            [compute_subunit_explicit_features(ev, su) for su in subunits],
+            axis=0,
+        ).astype(np.float32)
+        su_start_ms = np.array([su.start_ms for su in subunits], dtype=np.float64)
+        su_end_ms = np.array([su.end_ms for su in subunits], dtype=np.float64)
+        su_start_beat = np.array([su.start_beat for su in subunits], dtype=np.float64)
+        su_end_beat = np.array([su.end_beat for su in subunits], dtype=np.float64)
+        slow_read, no_rest_jump = compute_chart_soflan_metadata(
+            ev, su_start_beat, su_end_beat, su_start_ms, su_end_ms, ch.is_rest
+        )
+        refreshed.append(
+            ChartDifficultyCache(
+                chart_idx=ch.chart_idx,
+                chart_id=ch.chart_id,
+                song_group_id=ch.song_group_id,
+                split=ch.split,
+                title=ch.title,
+                diftype=ch.diftype,
+                level=ch.level,
+                labels=ch.labels,
+                segments=ch.segments,
+                subunit_segment_idx=ch.subunit_segment_idx,
+                subunit_start_ms=su_start_ms,
+                subunit_end_ms=su_end_ms,
+                subunit_start_beat=su_start_beat,
+                subunit_end_beat=su_end_beat,
+                h_1p=ch.h_1p,
+                h_2p=ch.h_2p,
+                d_1p=ch.d_1p,
+                d_2p=ch.d_2p,
+                has_ev_1p=ch.has_ev_1p,
+                has_ev_2p=ch.has_ev_2p,
+                x_exp=new_exp,
+                n_judged=ch.n_judged,
+                duration_s=ch.duration_s,
+                hcn_lane_s=ch.hcn_lane_s,
+                cn_lane_s=ch.cn_lane_s,
+                is_rest=ch.is_rest,
+                chart_total_judged=ch.chart_total_judged,
+                slow_read_log=slow_read,
+                no_rest_bpm_jump=no_rest_jump,
+            )
+        )
+    return save_feature_cache(refreshed, output_dir, metadata=old_meta)
 
 
 def build_dp12_feature_cache(
