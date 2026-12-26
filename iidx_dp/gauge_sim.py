@@ -38,6 +38,8 @@ class GaugeMetaBatch:
     is_rest: Tensor  # (B, T) bool
     valid: Tensor  # (B, T) bool
     chart_total_judged: Tensor  # (B,) float32/64 > 0
+    slow_read_log: Tensor | None = None  # (B, T) float32 >= 0: log(bpm_max / eff_bpm)
+    no_rest_bpm_jump: Tensor | None = None  # (B, T) float32 >= 0: no-rest |Δlog BPM| >= 0.25
 
 
 @dataclass(frozen=True)
@@ -48,7 +50,14 @@ class GaugeSimOutput:
     fatigue: Tensor  # (B, T)
     s_star: dict[str, Tensor]  # keys: ec, nc, hc, exh -> (B,)
     pred: dict[str, Tensor]  # keys: ec, hc, exh, zasa -> (B,)
+    has_gauge_updates: Tensor  # (B,) bool: rows with at least one gauge-updating unit
     trajectories: dict[str, Tensor] | None = None  # optional (B, T) at s*_g
+
+
+def gauge_update_mask(meta: GaugeMetaBatch) -> Tensor:
+    """Mark active units that actually simulate a gauge update."""
+    active = meta.valid & (~meta.is_rest)
+    return active & ((meta.n_judged > 0) | (meta.hcn_lane_s > 0))
 
 
 def _inv_softplus(y: float) -> float:
@@ -76,6 +85,8 @@ def _groove_scan(
 ) -> tuple[Tensor, Tensor | None]:
     bsz, steps = delta.shape
     g = torch.full((bsz,), 22.0, dtype=delta.dtype, device=delta.device)
+    if steps == 0:
+        return g, (delta.new_empty((bsz, 0)) if return_traj else None)
     traj_list: list[Tensor] | None = [] if return_traj else None
     for t in range(steps):
         x = g + delta[:, t]
@@ -92,6 +103,8 @@ def _survival_scan(
 ) -> Tensor:
     bsz, steps = delta.shape
     g = torch.full((bsz,), 100.0, dtype=delta.dtype, device=delta.device)
+    if steps == 0:
+        return delta.new_empty((bsz, 0))
     traj_list: list[Tensor] = []
     one_minus_rho = 1.0 - rho_low
     for t in range(steps):
@@ -104,6 +117,30 @@ def _survival_scan(
         g = torch.where(active[:, t], g_cand, g)
         traj_list.append(g)
     return torch.stack(traj_list, dim=1)
+
+
+def _survival_margin_from_trajectory(
+    trajectory: Tensor, update_mask: Tensor, tau: float
+) -> Tensor:
+    """Soft-min survival margin over gauge-updating trajectory positions."""
+    if not math.isfinite(tau) or tau <= 0.0:
+        raise ValueError("softmin_tau must be finite and positive")
+    if trajectory.shape[1] == 0:
+        return torch.full(
+            (trajectory.shape[0],), 100.0, dtype=trajectory.dtype, device=trajectory.device
+        )
+    has_update = update_mask.any(dim=1)
+    # Give update-free rows a safe dummy position at index 0 so logsumexp never
+    # sees an all-masked row and cannot emit NaN gradients through -inf entries.
+    col0_dummy = torch.zeros_like(update_mask)
+    col0_dummy[:, 0] = ~has_update
+    eff_mask = update_mask | col0_dummy
+    eff_traj = torch.where(col0_dummy, torch.full_like(trajectory, 100.0), trajectory)
+    neg_g_over_tau = torch.where(
+        eff_mask, -eff_traj / tau, torch.full_like(eff_traj, float("-inf"))
+    )
+    m = -tau * torch.logsumexp(neg_g_over_tau, dim=1)
+    return torch.where(has_update, m, torch.full_like(m, 100.0))
 
 
 def hc_low_life_step(
@@ -170,6 +207,7 @@ class DifferentiableGaugeSimulator(nn.Module):
         self,
         *,
         use_stamina: bool = True,
+        use_soflan_penalty: bool = False,
         bisect_steps: int = 24,
         s_lo: float = -15.0,
         s_hi: float = 35.0,
@@ -181,17 +219,22 @@ class DifferentiableGaugeSimulator(nn.Module):
             raise ValueError("bisect_steps must be >= 8")
         if s_hi <= s_lo:
             raise ValueError("s_hi must be > s_lo")
+        if not math.isfinite(softmin_tau) or softmin_tau <= 0.0:
+            raise ValueError("softmin_tau must be finite and positive")
         self.use_stamina = bool(use_stamina)
+        self.use_soflan_penalty = bool(use_soflan_penalty)
         self.bisect_steps = int(bisect_steps)
         self.s_lo = float(s_lo)
         self.s_hi = float(s_hi)
         self.clamp_beta = float(clamp_beta)
         self.softmin_tau = float(softmin_tau)
 
-        # Skill-independent stamina/fatigue dynamics.
+        # Skill-independent stamina/fatigue & soflan reading dynamics.
         self.d_fat = nn.Parameter(torch.tensor(7.0, dtype=torch.float32))
         self.log_tau_rec = nn.Parameter(torch.tensor(math.log(10.0), dtype=torch.float32))
         self.raw_gamma_f = nn.Parameter(torch.tensor(_inv_softplus(0.01), dtype=torch.float32))
+        self.raw_gamma_slow = nn.Parameter(torch.tensor(_inv_softplus(0.5), dtype=torch.float32))
+        self.raw_gamma_jump = nn.Parameter(torch.tensor(_inv_softplus(0.5), dtype=torch.float32))
 
         # IRT skill-to-miss slope (log-space) and HCN difficulty offset.
         self.raw_alpha = nn.Parameter(torch.tensor(math.log(0.60), dtype=torch.float32))
@@ -226,29 +269,44 @@ class DifferentiableGaugeSimulator(nn.Module):
         self.zasa_cal = MonotonePiecewiseLinear()
 
     def _compute_fatigue(self, d_t: Tensor, meta: GaugeMetaBatch) -> tuple[Tensor, Tensor]:
+        if self.use_soflan_penalty and (
+            meta.slow_read_log is None or meta.no_rest_bpm_jump is None
+        ):
+            raise ValueError("S4 requires complete soflan metadata")
+        if d_t.shape[1] == 0:
+            return d_t, torch.zeros_like(d_t)
         if not self.use_stamina:
-            zeros = torch.zeros_like(d_t)
-            return d_t, zeros
+            fatigue = torch.zeros_like(d_t)
+            d_eff = d_t
+        else:
+            bsz, steps = d_t.shape
+            tau_rec = _pos(self.log_tau_rec, -2.0, 5.0) + 2.0
+            gamma_f = F.softplus(self.raw_gamma_f)
+            dt = meta.duration_s.to(dtype=d_t.dtype).clamp(min=1e-3)
+            active = meta.valid & (~meta.is_rest)
+            rate = meta.n_judged.to(dtype=d_t.dtype) / dt.clamp(min=0.25)
+            raw_load = F.softplus(d_t - self.d_fat) * rate
+            load = torch.where(active, raw_load, torch.zeros_like(raw_load))
+            decay = torch.exp(-dt / tau_rec)
 
-        bsz, steps = d_t.shape
-        tau_rec = _pos(self.log_tau_rec, -2.0, 5.0) + 2.0
-        gamma_f = F.softplus(self.raw_gamma_f)
-        dt = meta.duration_s.to(dtype=d_t.dtype).clamp(min=1e-3)
-        active = meta.valid & (~meta.is_rest)
-        rate = meta.n_judged.to(dtype=d_t.dtype) / dt.clamp(min=0.25)
-        raw_load = F.softplus(d_t - self.d_fat) * rate
-        load = torch.where(active, raw_load, torch.zeros_like(raw_load))
-        decay = torch.exp(-dt / tau_rec)
+            f_prev = torch.zeros(bsz, dtype=d_t.dtype, device=d_t.device)
+            f_list: list[Tensor] = []
+            for t in range(steps):
+                f_cand = decay[:, t] * f_prev + (1.0 - decay[:, t]) * load[:, t]
+                f_curr = torch.where(meta.valid[:, t], f_cand, f_prev)
+                f_list.append(f_curr)
+                f_prev = f_curr
+            fatigue = torch.stack(f_list, dim=1)
+            d_eff = d_t + gamma_f * fatigue
 
-        f_prev = torch.zeros(bsz, dtype=d_t.dtype, device=d_t.device)
-        f_list: list[Tensor] = []
-        for t in range(steps):
-            f_cand = decay[:, t] * f_prev + (1.0 - decay[:, t]) * load[:, t]
-            f_curr = torch.where(meta.valid[:, t], f_cand, f_prev)
-            f_list.append(f_curr)
-            f_prev = f_curr
-        fatigue = torch.stack(f_list, dim=1)
-        d_eff = d_t + gamma_f * fatigue
+        # Skill-independent soflan reading penalty (zero on constant-BPM charts; preserves monotonicity in s).
+        if self.use_soflan_penalty:
+            active = meta.valid & (~meta.is_rest)
+            assert meta.slow_read_log is not None and meta.no_rest_bpm_jump is not None
+            slow = torch.where(active, meta.slow_read_log.to(dtype=d_t.dtype), torch.zeros_like(d_t))
+            d_eff = d_eff + F.softplus(self.raw_gamma_slow) * slow
+            jump = torch.where(active, meta.no_rest_bpm_jump.to(dtype=d_t.dtype), torch.zeros_like(d_t))
+            d_eff = d_eff + F.softplus(self.raw_gamma_jump) * jump
         return d_eff, fatigue
 
     def _irt_counts(
@@ -280,7 +338,7 @@ class DifferentiableGaugeSimulator(nn.Module):
         hits, misses, hcn_fail = self._irt_counts(s, d_eff, meta)
         bsz, steps = d_eff.shape
         total_n = meta.chart_total_judged.to(dtype=d_eff.dtype).clamp(min=1.0)
-        active = meta.valid & (~meta.is_rest)
+        update = gauge_update_mask(meta)
 
         if gauge in ("ec", "nc"):
             l_ec = _pos(self.log_l_ec, -2.0, 4.0)
@@ -294,7 +352,7 @@ class DifferentiableGaugeSimulator(nn.Module):
                 h_val = h_ec + _pos(self.log_dh_nc, -4.0, 5.0)
 
             delta = r[:, None] * hits - l_val * misses - h_val * hcn_fail
-            g_end, traj_t = _groove_scan(delta, active, self.clamp_beta, return_traj=True)
+            g_end, traj_t = _groove_scan(delta, update, self.clamp_beta, return_traj=True)
             assert traj_t is not None
             return g_end - 80.0, traj_t
 
@@ -312,13 +370,8 @@ class DifferentiableGaugeSimulator(nn.Module):
                 rho_low = torch.ones((bsz,), dtype=d_eff.dtype, device=d_eff.device)
 
             delta = r_val * hits - l_val * misses - h_val * hcn_fail
-            traj_t = _survival_scan(delta, active, rho_low, self.clamp_beta)
-
-            has_active = active.any(dim=1, keepdim=True)
-            eff_mask = torch.where(has_active, active, meta.valid)
-            masked_g = torch.where(eff_mask, traj_t, torch.full_like(traj_t, 1e4))
-            tau = self.softmin_tau
-            margin = -tau * torch.logsumexp(-masked_g / tau, dim=1)
+            traj_t = _survival_scan(delta, update, rho_low, self.clamp_beta)
+            margin = _survival_margin_from_trajectory(traj_t, update, self.softmin_tau)
             return margin, traj_t
 
         raise ValueError(f"Unknown simulation gauge {gauge!r}")
@@ -384,12 +437,17 @@ class DifferentiableGaugeSimulator(nn.Module):
     ) -> GaugeSimOutput:
         if d_t.ndim != 2:
             raise ValueError(f"Expected d_t shape (B, T), got {tuple(d_t.shape)}")
+        if self.use_soflan_penalty and (
+            meta.slow_read_log is None or meta.no_rest_bpm_jump is None
+        ):
+            raise ValueError("S4 requires complete soflan metadata")
         bsz = d_t.shape[0]
         d_eff, fatigue = self._compute_fatigue(d_t, meta)
 
         # Pair EC+NC into one (2*B, T) groove scan and HC+EXH into one (2*B, T) survival scan.
         active = meta.valid & (~meta.is_rest)
-        active_2 = torch.cat((active, active), dim=0)
+        update_mask = gauge_update_mask(meta)
+        update_2 = torch.cat((update_mask, update_mask), dim=0)
         d_eff_2 = torch.cat((d_eff, d_eff), dim=0)
         n_j = torch.where(active, meta.n_judged.to(dtype=d_eff.dtype), torch.zeros_like(d_eff))
         hcn_s = torch.where(active, meta.hcn_lane_s.to(dtype=d_eff.dtype), torch.zeros_like(d_eff))
@@ -414,7 +472,7 @@ class DifferentiableGaugeSimulator(nn.Module):
             p_m = torch.sigmoid(alpha * (d_eff_2 - s_col))
             p_h = torch.sigmoid(alpha * (d_eff_2 + self.delta_hcn - s_col))
             delta = r_grv * (n_j_2 * (1.0 - p_m)) - l_grv * (n_j_2 * p_m) - h_grv * (hcn_s_2 * p_h)
-            g_end, _ = _groove_scan(delta, active_2, self.clamp_beta, return_traj=False)
+            g_end, _ = _groove_scan(delta, update_2, self.clamp_beta, return_traj=False)
             return g_end - 80.0
 
         s_grv = self._solve_critical_skill(_groove_margin, 2 * bsz, d_eff.dtype, d_eff.device)
@@ -433,18 +491,13 @@ class DifferentiableGaugeSimulator(nn.Module):
         rho_srv = torch.cat(
             (rho_hc.expand(bsz), torch.ones((bsz,), dtype=d_eff.dtype, device=d_eff.device)), dim=0
         )
-        has_active = active.any(dim=1, keepdim=True)
-        eff_mask_2 = torch.cat((torch.where(has_active, active, meta.valid),) * 2, dim=0)
-        tau = self.softmin_tau
-
         def _survival_margin(s_cand: Tensor) -> Tensor:
             s_col = s_cand[:, None]
             p_m = torch.sigmoid(alpha * (d_eff_2 - s_col))
             p_h = torch.sigmoid(alpha * (d_eff_2 + self.delta_hcn - s_col))
             delta = r_srv * (n_j_2 * (1.0 - p_m)) - l_srv * (n_j_2 * p_m) - h_srv * (hcn_s_2 * p_h)
-            traj_t = _survival_scan(delta, active_2, rho_srv, self.clamp_beta)
-            masked_g = torch.where(eff_mask_2, traj_t, torch.full_like(traj_t, 1e4))
-            return -tau * torch.logsumexp(-masked_g / tau, dim=1)
+            traj_t = _survival_scan(delta, update_2, rho_srv, self.clamp_beta)
+            return _survival_margin_from_trajectory(traj_t, update_2, self.softmin_tau)
 
         s_srv = self._solve_critical_skill(_survival_margin, 2 * bsz, d_eff.dtype, d_eff.device)
 
@@ -473,5 +526,6 @@ class DifferentiableGaugeSimulator(nn.Module):
             fatigue=fatigue,
             s_star=s_star,
             pred=pred,
+            has_gauge_updates=update_mask.any(dim=1),
             trajectories=trajs,
         )

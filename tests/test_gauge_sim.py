@@ -267,6 +267,284 @@ class TestGaugeSimulator(unittest.TestCase):
             loss.backward()
             self.assertTrue(d_t.grad is None or bool(torch.isfinite(d_t.grad).all()))
 
+    def test_soflan_reading_penalty_raises_critical_skill(self) -> None:
+        sim = DifferentiableGaugeSimulator(use_stamina=False, use_soflan_penalty=True)
+        d_t = torch.tensor([[8.0] * 8])
+        m_base = _make_meta([40.0] * 8)
+        m_const = GaugeMetaBatch(
+            n_judged=m_base.n_judged,
+            duration_s=m_base.duration_s,
+            hcn_lane_s=m_base.hcn_lane_s,
+            is_rest=m_base.is_rest,
+            valid=m_base.valid,
+            chart_total_judged=m_base.chart_total_judged,
+            slow_read_log=torch.zeros((1, 8), dtype=torch.float32),
+            no_rest_bpm_jump=torch.zeros((1, 8), dtype=torch.float32),
+        )
+        m_soflan = GaugeMetaBatch(
+            n_judged=m_const.n_judged,
+            duration_s=m_const.duration_s,
+            hcn_lane_s=m_const.hcn_lane_s,
+            is_rest=m_const.is_rest,
+            valid=m_const.valid,
+            chart_total_judged=m_const.chart_total_judged,
+            slow_read_log=torch.tensor([[0.0, 0.7, 0.7, 0.7, 0.0, 0.0, 0.0, 0.0]]),
+            no_rest_bpm_jump=torch.tensor([[0.0, 0.7, 0.0, 0.0, 0.7, 0.0, 0.0, 0.0]]),
+        )
+        o_const = sim(d_t, m_const)
+        o_soflan = sim(d_t, m_soflan)
+        for g in ("ec", "nc", "hc", "exh"):
+            self.assertGreater(float(o_soflan.s_star[g].item()), float(o_const.s_star[g].item()))
+
+        with self.assertRaisesRegex(ValueError, "S4 requires complete soflan metadata"):
+            sim(d_t, m_base)
+        with self.assertRaisesRegex(ValueError, "S4 requires complete soflan metadata"):
+            sim(d_t, _make_meta([40.0] * 8))
+
+    def test_empty_time_axis_returns_defined_contract(self) -> None:
+        bsz = 2
+        d_t = torch.zeros((bsz, 0), dtype=torch.float32)
+        meta = GaugeMetaBatch(
+            n_judged=torch.zeros((bsz, 0), dtype=torch.float32),
+            duration_s=torch.ones((bsz, 0), dtype=torch.float32),
+            hcn_lane_s=torch.zeros((bsz, 0), dtype=torch.float32),
+            is_rest=torch.zeros((bsz, 0), dtype=torch.bool),
+            valid=torch.zeros((bsz, 0), dtype=torch.bool),
+            chart_total_judged=torch.ones(bsz, dtype=torch.float32),
+        )
+        for use_stamina in (False, True):
+            for return_traj in (False, True):
+                with self.subTest(use_stamina=use_stamina, return_traj=return_traj):
+                    sim = DifferentiableGaugeSimulator(use_stamina=use_stamina)
+                    out = sim(d_t, meta, return_trajectories=return_traj)
+                    self.assertEqual(tuple(out.d_eff.shape), (bsz, 0))
+                    self.assertEqual(tuple(out.fatigue.shape), (bsz, 0))
+                    self.assertTrue(torch.equal(out.s_star["ec"], torch.full((bsz,), sim.s_hi)))
+                    self.assertTrue(torch.equal(out.s_star["nc"], torch.full((bsz,), sim.s_hi)))
+                    self.assertTrue(torch.equal(out.s_star["hc"], torch.full((bsz,), sim.s_lo)))
+                    self.assertTrue(torch.equal(out.s_star["exh"], torch.full((bsz,), sim.s_lo)))
+                    self.assertTrue(torch.equal(out.pred["hc"], out.s_star["hc"]))
+                    expected_ec = (
+                        torch.exp(sim.log_a_ec) * (out.s_star["ec"] - sim.S_REF)
+                        + sim.S_REF
+                        + sim.b_ec
+                    )
+                    expected_exh = (
+                        torch.exp(sim.log_a_exh) * (out.s_star["exh"] - sim.S_REF)
+                        + sim.S_REF
+                        + sim.b_exh
+                    )
+                    self.assertTrue(torch.allclose(out.pred["ec"], expected_ec))
+                    self.assertTrue(torch.allclose(out.pred["exh"], expected_exh))
+                    self.assertTrue(torch.allclose(out.pred["zasa"], sim.zasa_cal(out.s_star["nc"])))
+                    self.assertEqual(tuple(out.has_gauge_updates.shape), (bsz,))
+                    self.assertEqual(out.has_gauge_updates.dtype, torch.bool)
+                    self.assertFalse(bool(out.has_gauge_updates.any()))
+                    if return_traj:
+                        self.assertIsNotNone(out.trajectories)
+                        assert out.trajectories is not None
+                        for g in SIM_GAUGE_NAMES:
+                            self.assertEqual(tuple(out.trajectories[g].shape), (bsz, 0))
+                    else:
+                        self.assertIsNone(out.trajectories)
+
+    def test_all_rest_and_empty_chart_have_same_solver_fallback(self) -> None:
+        bsz = 2
+        meta_empty = GaugeMetaBatch(
+            n_judged=torch.zeros((bsz, 0)),
+            duration_s=torch.ones((bsz, 0)),
+            hcn_lane_s=torch.zeros((bsz, 0)),
+            is_rest=torch.zeros((bsz, 0), dtype=torch.bool),
+            valid=torch.zeros((bsz, 0), dtype=torch.bool),
+            chart_total_judged=torch.ones(bsz),
+        )
+        meta_rest = GaugeMetaBatch(
+            n_judged=torch.zeros((bsz, 5)),
+            duration_s=torch.ones((bsz, 5)),
+            hcn_lane_s=torch.zeros((bsz, 5)),
+            is_rest=torch.ones((bsz, 5), dtype=torch.bool),
+            valid=torch.ones((bsz, 5), dtype=torch.bool),
+            chart_total_judged=torch.ones(bsz),
+        )
+        for use_stamina in (False, True):
+            sim = DifferentiableGaugeSimulator(use_stamina=use_stamina)
+            out_empty = sim(torch.zeros((bsz, 0)), meta_empty)
+            out_rest = sim(torch.full((bsz, 5), 9.0), meta_rest)
+            self.assertTrue(torch.equal(out_empty.has_gauge_updates, out_rest.has_gauge_updates))
+            for g in ("ec", "nc", "hc", "exh"):
+                torch.testing.assert_close(
+                    out_empty.s_star[g], out_rest.s_star[g], atol=1e-12, rtol=0
+                )
+            for g in ("ec", "hc", "exh", "zasa"):
+                torch.testing.assert_close(
+                    out_empty.pred[g], out_rest.pred[g], atol=1e-12, rtol=0
+                )
+
+    def test_zero_judgment_active_unit_refinement_is_invariant(self) -> None:
+        def _build(d_vals, n_vals, dur_vals, dtype):
+            t = len(d_vals)
+            nj = torch.tensor([n_vals], dtype=dtype)
+            return GaugeMetaBatch(
+                n_judged=nj,
+                duration_s=torch.tensor([dur_vals], dtype=dtype),
+                hcn_lane_s=torch.zeros((1, t), dtype=dtype),
+                is_rest=torch.zeros((1, t), dtype=torch.bool),
+                valid=torch.ones((1, t), dtype=torch.bool),
+                chart_total_judged=nj.sum(dim=1).clamp(min=1.0),
+            )
+
+        orig_args = (
+            [8.0, 6.0, 9.0],
+            [40.0, 0.0, 40.0],
+            [1.0, 2.0, 1.0],
+        )
+        refined_args = (
+            [8.0, 6.0, 6.0, 6.0, 6.0, 9.0],
+            [40.0, 0.0, 0.0, 0.0, 0.0, 40.0],
+            [1.0, 0.5, 0.5, 0.5, 0.5, 1.0],
+        )
+        for use_stamina in (False, True):
+            with self.subTest(use_stamina=use_stamina):
+                sim = DifferentiableGaugeSimulator(
+                    use_stamina=use_stamina, bisect_steps=40
+                ).double()
+                d_orig = torch.tensor([orig_args[0]], dtype=torch.float64)
+                m_orig = _build(*orig_args, dtype=torch.float64)
+                d_ref = torch.tensor([refined_args[0]], dtype=torch.float64)
+                m_ref = _build(*refined_args, dtype=torch.float64)
+                out_orig = sim(d_orig, m_orig, return_trajectories=True)
+                out_ref = sim(d_ref, m_ref, return_trajectories=True)
+                for g in ("ec", "nc", "hc", "exh"):
+                    torch.testing.assert_close(
+                        out_orig.s_star[g], out_ref.s_star[g], atol=1e-8, rtol=0
+                    )
+                for g in ("ec", "hc", "exh", "zasa"):
+                    torch.testing.assert_close(
+                        out_orig.pred[g], out_ref.pred[g], atol=1e-8, rtol=0
+                    )
+                assert out_orig.trajectories is not None and out_ref.trajectories is not None
+                for g in SIM_GAUGE_NAMES:
+                    torch.testing.assert_close(
+                        out_orig.trajectories[g][:, [0, 2]],
+                        out_ref.trajectories[g][:, [0, 5]],
+                        atol=1e-10,
+                        rtol=0,
+                    )
+
+        # float32 smoke.
+        for use_stamina in (False, True):
+            sim_f = DifferentiableGaugeSimulator(
+                use_stamina=use_stamina, bisect_steps=40
+            )
+            out_orig = sim_f(
+                torch.tensor([orig_args[0]], dtype=torch.float32),
+                _build(*orig_args, dtype=torch.float32),
+                return_trajectories=True,
+            )
+            out_ref = sim_f(
+                torch.tensor([refined_args[0]], dtype=torch.float32),
+                _build(*refined_args, dtype=torch.float32),
+                return_trajectories=True,
+            )
+            for g in ("ec", "nc", "hc", "exh"):
+                torch.testing.assert_close(
+                    out_orig.s_star[g], out_ref.s_star[g], atol=1e-5, rtol=0
+                )
+            for g in ("ec", "hc", "exh", "zasa"):
+                torch.testing.assert_close(
+                    out_orig.pred[g], out_ref.pred[g], atol=1e-5, rtol=0
+                )
+
+    def test_zero_judgment_unit_does_not_soft_clamp_gauge(self) -> None:
+        sim = DifferentiableGaugeSimulator(use_stamina=True)
+        d_t = torch.tensor([[8.0, 10.0, 10.0, 9.0]])
+        meta = GaugeMetaBatch(
+            n_judged=torch.tensor([[40.0, 0.0, 0.0, 40.0]]),
+            duration_s=torch.tensor([[1.0, 1.0, 1.0, 1.0]]),
+            hcn_lane_s=torch.zeros((1, 4)),
+            is_rest=torch.zeros((1, 4), dtype=torch.bool),
+            valid=torch.ones((1, 4), dtype=torch.bool),
+            chart_total_judged=torch.tensor([80.0]),
+        )
+        d_eff, _ = sim._compute_fatigue(d_t, meta)
+        s = torch.tensor([0.0])
+        for g in SIM_GAUGE_NAMES:
+            _, traj = sim.simulate_gauge(g, s, d_eff, meta)
+            self.assertTrue(torch.equal(traj[:, 1], traj[:, 0]), f"{g} drifted on zero-unit step 1")
+            self.assertTrue(torch.equal(traj[:, 2], traj[:, 0]), f"{g} drifted on zero-unit step 2")
+
+    def test_hcn_only_unit_still_updates_gauge(self) -> None:
+        sim = DifferentiableGaugeSimulator(use_stamina=False)
+        d_t = torch.tensor([[8.0]])
+        meta = GaugeMetaBatch(
+            n_judged=torch.tensor([[0.0]]),
+            duration_s=torch.tensor([[1.0]]),
+            hcn_lane_s=torch.tensor([[2.0]]),
+            is_rest=torch.tensor([[False]]),
+            valid=torch.tensor([[True]]),
+            chart_total_judged=torch.tensor([2.0]),
+        )
+        out = sim(d_t, meta)
+        self.assertTrue(bool(out.has_gauge_updates.item()))
+        d_eff, _ = sim._compute_fatigue(d_t, meta)
+        s = torch.tensor([-15.0])
+        _, traj_hc = sim.simulate_gauge("hc", s, d_eff, meta)
+        self.assertLess(float(traj_hc[0, -1].item()), 100.0)
+
+    def test_mixed_empty_rows_keep_finite_ift_gradients(self) -> None:
+        torch.manual_seed(0)
+        sim = DifferentiableGaugeSimulator(
+            use_stamina=True, use_soflan_penalty=True, bisect_steps=32
+        )
+        d_t = torch.tensor(
+            [[8.0, 10.0, 9.0, 7.0], [6.0, 5.0, 7.0, 8.0]], requires_grad=True
+        )
+        meta = GaugeMetaBatch(
+            n_judged=torch.tensor(
+                [[40.0, 50.0, 45.0, 35.0], [0.0, 0.0, 0.0, 0.0]]
+            ),
+            duration_s=torch.ones((2, 4)),
+            hcn_lane_s=torch.tensor(
+                [[0.0, 0.5, 0.0, 0.5], [0.0, 0.0, 0.0, 0.0]]
+            ),
+            is_rest=torch.tensor([[False, False, False, False], [False, False, False, False]]),
+            valid=torch.ones((2, 4), dtype=torch.bool),
+            chart_total_judged=torch.tensor([170.0, 1.0]),
+            slow_read_log=torch.tensor(
+                [[0.0, 0.5, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+            ),
+            no_rest_bpm_jump=torch.tensor(
+                [[0.0, 0.5, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+            ),
+        )
+        out = sim(d_t, meta)
+        self.assertTrue(torch.equal(out.has_gauge_updates, torch.tensor([True, False])))
+        loss = out.s_star["ec"].sum() + out.s_star["hc"].sum()
+        loss = loss + sum(v.sum() for v in out.pred.values())
+        loss.backward()
+        for name, p in sim.named_parameters():
+            self.assertIsNotNone(p.grad, f"No gradient for {name}")
+            assert p.grad is not None
+            self.assertTrue(bool(torch.isfinite(p.grad).all()), f"Non-finite gradient for {name}")
+        assert d_t.grad is not None
+        self.assertTrue(bool(torch.isfinite(d_t.grad).all()))
+
+    def test_single_and_paired_gauge_paths_agree(self) -> None:
+        sim = DifferentiableGaugeSimulator(use_stamina=True)
+        d_t = torch.tensor([[7.0, 10.5, 11.5, 6.0, 9.5, 11.0]])
+        meta = _make_meta(
+            [35.0, 45.0, 55.0, 30.0, 40.0, 50.0],
+            hcn_lane_s=[0.0, 1.2, 0.0, 0.0, 0.8, 0.0],
+        )
+        out = sim(d_t, meta, return_trajectories=True)
+        assert out.trajectories is not None
+        with torch.no_grad():
+            for g in SIM_GAUGE_NAMES:
+                _, traj = sim.simulate_gauge(
+                    g, out.s_star[g].detach(), out.d_eff.detach(), meta
+                )
+                self.assertTrue(torch.equal(traj, out.trajectories[g]), f"{g} path mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()
