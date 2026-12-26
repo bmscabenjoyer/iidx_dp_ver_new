@@ -617,7 +617,7 @@ def multi_gauge_loss(
     gauge_weights: dict[str, float] = DEFAULT_GAUGE_WEIGHTS,
     huber_delta: float = 0.5,
     lambda_gap: float = 0.25,
-    lambda_cal: float = 0.05,
+    lambda_cal: float = 0.005,
 ) -> tuple[Tensor, dict[str, float]]:
     """Scale-balanced masked Huber loss + cross-gauge gap loss + calibration anchor."""
     device = pred["hc"].device

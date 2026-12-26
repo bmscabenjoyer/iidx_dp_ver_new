@@ -156,8 +156,15 @@ class MonotonePiecewiseLinear(nn.Module):
         return out
 
 
+def _pos(log_param: Tensor, lo: float = -6.0, hi: float = 8.0) -> Tensor:
+    """Smooth bounded log-space positive transform for uniform relative AdamW steps."""
+    return torch.exp(torch.clamp(log_param, min=lo, max=hi))
+
+
 class DifferentiableGaugeSimulator(nn.Module):
     """Simulate IIDX DP EC/NC/HC/EXH gauges and solve critical skills via IFT."""
+
+    S_REF: float = 8.0  # DP12 Ereter HC center for decoupled affine slope/shift calibration.
 
     def __init__(
         self,
@@ -183,34 +190,35 @@ class DifferentiableGaugeSimulator(nn.Module):
 
         # Skill-independent stamina/fatigue dynamics.
         self.d_fat = nn.Parameter(torch.tensor(7.0, dtype=torch.float32))
-        self.raw_tau_rec = nn.Parameter(torch.tensor(_inv_softplus(10.0), dtype=torch.float32))
+        self.log_tau_rec = nn.Parameter(torch.tensor(math.log(10.0), dtype=torch.float32))
         self.raw_gamma_f = nn.Parameter(torch.tensor(_inv_softplus(0.01), dtype=torch.float32))
 
-        # IRT skill-to-miss slope and HCN difficulty offset.
-        self.raw_alpha = nn.Parameter(torch.tensor(_inv_softplus(0.60), dtype=torch.float32))
+        # IRT skill-to-miss slope (log-space) and HCN difficulty offset.
+        self.raw_alpha = nn.Parameter(torch.tensor(math.log(0.60), dtype=torch.float32))
         self.delta_hcn = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
-        # Groove gauge parameters (EC, NC): total-note recovery c_gain / (N + N0).
-        self.raw_c_gain_ec = nn.Parameter(torch.tensor(_inv_softplus(320.0), dtype=torch.float32))
-        self.raw_n0_ec = nn.Parameter(torch.tensor(_inv_softplus(100.0), dtype=torch.float32))
-        self.raw_c_gain_nc = nn.Parameter(torch.tensor(_inv_softplus(260.0), dtype=torch.float32))
-        self.raw_n0_nc = nn.Parameter(torch.tensor(_inv_softplus(100.0), dtype=torch.float32))
-        self.raw_l_ec = nn.Parameter(torch.tensor(_inv_softplus(3.2), dtype=torch.float32))
-        self.raw_dl_nc = nn.Parameter(torch.tensor(_inv_softplus(1.3), dtype=torch.float32))
-        self.raw_h_ec = nn.Parameter(torch.tensor(_inv_softplus(2.0), dtype=torch.float32))
-        self.raw_dh_nc = nn.Parameter(torch.tensor(_inv_softplus(1.5), dtype=torch.float32))
+        # Groove gauge parameters (EC, NC) in log-space for scale-invariant optimization.
+        self.log_c_gain_ec = nn.Parameter(torch.tensor(math.log(320.0), dtype=torch.float32))
+        self.log_n0_ec = nn.Parameter(torch.tensor(math.log(100.0), dtype=torch.float32))
+        self.log_c_gain_nc = nn.Parameter(torch.tensor(math.log(260.0), dtype=torch.float32))
+        self.log_n0_nc = nn.Parameter(torch.tensor(math.log(100.0), dtype=torch.float32))
+        self.log_l_ec = nn.Parameter(torch.tensor(math.log(3.2), dtype=torch.float32))
+        self.log_dl_nc = nn.Parameter(torch.tensor(math.log(1.3), dtype=torch.float32))
+        self.log_h_ec = nn.Parameter(torch.tensor(math.log(2.0), dtype=torch.float32))
+        self.log_dh_nc = nn.Parameter(torch.tensor(math.log(1.5), dtype=torch.float32))
 
-        # Survival gauge parameters (HC, EXH).
-        self.raw_r_hc = nn.Parameter(torch.tensor(_inv_softplus(0.16), dtype=torch.float32))
-        self.raw_r_exh = nn.Parameter(torch.tensor(_inv_softplus(0.16), dtype=torch.float32))
-        self.raw_l_hc = nn.Parameter(torch.tensor(_inv_softplus(7.0), dtype=torch.float32))
-        self.raw_dl_exh = nn.Parameter(torch.tensor(_inv_softplus(7.0), dtype=torch.float32))
-        self.raw_h_hc = nn.Parameter(torch.tensor(_inv_softplus(12.0), dtype=torch.float32))
-        self.raw_dh_exh = nn.Parameter(torch.tensor(_inv_softplus(12.0), dtype=torch.float32))
+        # Survival gauge parameters (HC, EXH) in log-space.
+        self.log_r_hc = nn.Parameter(torch.tensor(math.log(0.16), dtype=torch.float32))
+        self.log_r_exh = nn.Parameter(torch.tensor(math.log(0.16), dtype=torch.float32))
+        self.log_l_hc = nn.Parameter(torch.tensor(math.log(7.0), dtype=torch.float32))
+        self.log_dl_exh = nn.Parameter(torch.tensor(math.log(7.0), dtype=torch.float32))
+        self.log_h_hc = nn.Parameter(torch.tensor(math.log(12.0), dtype=torch.float32))
+        self.log_dh_exh = nn.Parameter(torch.tensor(math.log(12.0), dtype=torch.float32))
         # rho_low in (0.2, 0.9), initialized at ~0.5.
         self.raw_rho_low = nn.Parameter(torch.tensor(math.log(3.0 / 4.0), dtype=torch.float32))
 
-        # Anchored scale calibration: HC is exact identity; EC/EXH are regularized affine.
+        # Anchored scale calibration: HC is exact identity; EC/EXH are centered around S_REF=8.0
+        # so slope (dispersion) and shift (mean offset) decouple cleanly.
         self.log_a_ec = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
         self.b_ec = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
         self.log_a_exh = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
@@ -223,7 +231,7 @@ class DifferentiableGaugeSimulator(nn.Module):
             return d_t, zeros
 
         bsz, steps = d_t.shape
-        tau_rec = F.softplus(self.raw_tau_rec) + 2.0
+        tau_rec = _pos(self.log_tau_rec, -2.0, 5.0) + 2.0
         gamma_f = F.softplus(self.raw_gamma_f)
         dt = meta.duration_s.to(dtype=d_t.dtype).clamp(min=1e-3)
         active = meta.valid & (~meta.is_rest)
@@ -246,7 +254,7 @@ class DifferentiableGaugeSimulator(nn.Module):
     def _irt_counts(
         self, s: Tensor, d_eff: Tensor, meta: GaugeMetaBatch
     ) -> tuple[Tensor, Tensor, Tensor]:
-        alpha = F.softplus(self.raw_alpha) + 1e-3
+        alpha = _pos(self.raw_alpha, -3.0, 2.5)
         active = meta.valid & (~meta.is_rest)
         n_j = torch.where(
             active, meta.n_judged.to(dtype=d_eff.dtype), torch.zeros_like(d_eff)
@@ -275,19 +283,15 @@ class DifferentiableGaugeSimulator(nn.Module):
         active = meta.valid & (~meta.is_rest)
 
         if gauge in ("ec", "nc"):
-            l_ec = F.softplus(self.raw_l_ec) + 0.1
-            h_ec = F.softplus(self.raw_h_ec)
+            l_ec = _pos(self.log_l_ec, -2.0, 4.0)
+            h_ec = _pos(self.log_h_ec, -4.0, 5.0)
             if gauge == "ec":
-                r = (F.softplus(self.raw_c_gain_ec) + 1.0) / (
-                    total_n + F.softplus(self.raw_n0_ec) + 1.0
-                )
+                r = _pos(self.log_c_gain_ec, 1.0, 8.0) / (total_n + _pos(self.log_n0_ec, 0.0, 7.0))
                 l_val, h_val = l_ec, h_ec
             else:
-                r = (F.softplus(self.raw_c_gain_nc) + 1.0) / (
-                    total_n + F.softplus(self.raw_n0_nc) + 1.0
-                )
-                l_val = l_ec + F.softplus(self.raw_dl_nc)
-                h_val = h_ec + F.softplus(self.raw_dh_nc)
+                r = _pos(self.log_c_gain_nc, 1.0, 8.0) / (total_n + _pos(self.log_n0_nc, 0.0, 7.0))
+                l_val = l_ec + _pos(self.log_dl_nc, -4.0, 4.0)
+                h_val = h_ec + _pos(self.log_dh_nc, -4.0, 5.0)
 
             delta = r[:, None] * hits - l_val * misses - h_val * hcn_fail
             g_end, traj_t = _groove_scan(delta, active, self.clamp_beta, return_traj=True)
@@ -295,16 +299,16 @@ class DifferentiableGaugeSimulator(nn.Module):
             return g_end - 80.0, traj_t
 
         if gauge in ("hc", "exh"):
-            l_hc = F.softplus(self.raw_l_hc) + 0.1
-            h_hc = F.softplus(self.raw_h_hc)
+            l_hc = _pos(self.log_l_hc, -2.0, 4.0)
+            h_hc = _pos(self.log_h_hc, -4.0, 5.0)
             if gauge == "hc":
-                r_val = F.softplus(self.raw_r_hc) + 1e-3
+                r_val = _pos(self.log_r_hc, -5.0, 2.0)
                 l_val, h_val = l_hc, h_hc
                 rho_low = (0.2 + 0.7 * torch.sigmoid(self.raw_rho_low)).expand(bsz)
             else:
-                r_val = F.softplus(self.raw_r_exh) + 1e-3
-                l_val = l_hc + F.softplus(self.raw_dl_exh)
-                h_val = h_hc + F.softplus(self.raw_dh_exh)
+                r_val = _pos(self.log_r_exh, -5.0, 2.0)
+                l_val = l_hc + _pos(self.log_dl_exh, -4.0, 4.0)
+                h_val = h_hc + _pos(self.log_dh_exh, -4.0, 5.0)
                 rho_low = torch.ones((bsz,), dtype=d_eff.dtype, device=d_eff.device)
 
             delta = r_val * hits - l_val * misses - h_val * hcn_fail
@@ -368,10 +372,8 @@ class DifferentiableGaugeSimulator(nn.Module):
         return torch.where(bracketed, s_ift, s_det)
 
     def calibration_reg_loss(self) -> Tensor:
-        """L2 anchor keeping EC/EXH affine calibrations close to identity."""
-        a_ec = torch.exp(self.log_a_ec)
-        a_exh = torch.exp(self.log_a_exh)
-        return (a_ec - 1.0) ** 2 + self.b_ec ** 2 + (a_exh - 1.0) ** 2 + self.b_exh ** 2
+        """Mild slope-only anchor on EC/EXH (mean shift b_g stays unpenalized and decoupled)."""
+        return self.log_a_ec ** 2 + self.log_a_exh ** 2
 
     def forward(
         self,
@@ -393,16 +395,16 @@ class DifferentiableGaugeSimulator(nn.Module):
         hcn_s = torch.where(active, meta.hcn_lane_s.to(dtype=d_eff.dtype), torch.zeros_like(d_eff))
         n_j_2 = torch.cat((n_j, n_j), dim=0)
         hcn_s_2 = torch.cat((hcn_s, hcn_s), dim=0)
-        alpha = F.softplus(self.raw_alpha) + 1e-3
+        alpha = _pos(self.raw_alpha, -3.0, 2.5)
         total_n = meta.chart_total_judged.to(dtype=d_eff.dtype).clamp(min=1.0)
 
         # Groove pair (EC, NC).
-        r_ec = (F.softplus(self.raw_c_gain_ec) + 1.0) / (total_n + F.softplus(self.raw_n0_ec) + 1.0)
-        r_nc = (F.softplus(self.raw_c_gain_nc) + 1.0) / (total_n + F.softplus(self.raw_n0_nc) + 1.0)
-        l_ec = F.softplus(self.raw_l_ec) + 0.1
-        l_nc = l_ec + F.softplus(self.raw_dl_nc)
-        h_ec = F.softplus(self.raw_h_ec)
-        h_nc = h_ec + F.softplus(self.raw_dh_nc)
+        r_ec = _pos(self.log_c_gain_ec, 1.0, 8.0) / (total_n + _pos(self.log_n0_ec, 0.0, 7.0))
+        r_nc = _pos(self.log_c_gain_nc, 1.0, 8.0) / (total_n + _pos(self.log_n0_nc, 0.0, 7.0))
+        l_ec = _pos(self.log_l_ec, -2.0, 4.0)
+        l_nc = l_ec + _pos(self.log_dl_nc, -4.0, 4.0)
+        h_ec = _pos(self.log_h_ec, -4.0, 5.0)
+        h_nc = h_ec + _pos(self.log_dh_nc, -4.0, 5.0)
         r_grv = torch.cat((r_ec, r_nc), dim=0)[:, None]
         l_grv = torch.cat((l_ec.expand(bsz), l_nc.expand(bsz)), dim=0)[:, None]
         h_grv = torch.cat((h_ec.expand(bsz), h_nc.expand(bsz)), dim=0)[:, None]
@@ -418,12 +420,12 @@ class DifferentiableGaugeSimulator(nn.Module):
         s_grv = self._solve_critical_skill(_groove_margin, 2 * bsz, d_eff.dtype, d_eff.device)
 
         # Survival pair (HC, EXH).
-        r_hc = F.softplus(self.raw_r_hc) + 1e-3
-        r_exh = F.softplus(self.raw_r_exh) + 1e-3
-        l_hc = F.softplus(self.raw_l_hc) + 0.1
-        l_exh = l_hc + F.softplus(self.raw_dl_exh)
-        h_hc = F.softplus(self.raw_h_hc)
-        h_exh = h_hc + F.softplus(self.raw_dh_exh)
+        r_hc = _pos(self.log_r_hc, -5.0, 2.0)
+        r_exh = _pos(self.log_r_exh, -5.0, 2.0)
+        l_hc = _pos(self.log_l_hc, -2.0, 4.0)
+        l_exh = l_hc + _pos(self.log_dl_exh, -4.0, 4.0)
+        h_hc = _pos(self.log_h_hc, -4.0, 5.0)
+        h_exh = h_hc + _pos(self.log_dh_exh, -4.0, 5.0)
         rho_hc = 0.2 + 0.7 * torch.sigmoid(self.raw_rho_low)
         r_srv = torch.cat((r_hc.expand(bsz), r_exh.expand(bsz)), dim=0)[:, None]
         l_srv = torch.cat((l_hc.expand(bsz), l_exh.expand(bsz)), dim=0)[:, None]
@@ -462,8 +464,8 @@ class DifferentiableGaugeSimulator(nn.Module):
 
         pred = {
             "hc": s_star["hc"],
-            "ec": torch.exp(self.log_a_ec) * s_star["ec"] + self.b_ec,
-            "exh": torch.exp(self.log_a_exh) * s_star["exh"] + self.b_exh,
+            "ec": torch.exp(self.log_a_ec) * (s_star["ec"] - self.S_REF) + self.S_REF + self.b_ec,
+            "exh": torch.exp(self.log_a_exh) * (s_star["exh"] - self.S_REF) + self.S_REF + self.b_exh,
             "zasa": self.zasa_cal(s_star["nc"]),
         }
         return GaugeSimOutput(

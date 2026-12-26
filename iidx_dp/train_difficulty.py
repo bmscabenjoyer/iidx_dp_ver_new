@@ -385,7 +385,7 @@ def train_one_fold(
     epochs: int = 100,
     batch_size: int = 32,
     scorer_lr: float = 1e-3,
-    sim_lr: float = 5e-3,
+    sim_lr: float = 1.5e-2,
     patience: int = 25,
     bisect_steps: int = 18,
     device: str = "cpu",
