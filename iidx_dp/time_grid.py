@@ -43,7 +43,12 @@ from iidx_dp.corpus import (
     RAW_DP_LANES,
     TAP,
     ChartEvents,
-    time_at_beat,
+)
+from iidx_dp.beat_time import (
+    _bpm_segments,
+    beat_and_bpm_at_times,
+    event_bounds_ms,
+    resolve_beat_boundary,
 )
 
 FRAME_MS: float = 10.0
@@ -111,57 +116,6 @@ class PassageSpec:
     end_event_idx: int
     n_active_events: int
     song_group_id: str = ""
-
-
-def _bpm_segments(
-    bpm_beats: np.ndarray,
-    bpm_values: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Convert (bpm_beats, bpm_values) into aligned (seg_start_ms, seg_start_beat, seg_bpm)."""
-    if len(bpm_beats) == 0:
-        raise ValueError("Empty BPM track")
-    seg_beats: list[float] = [0.0]
-    seg_ms: list[float] = [0.0]
-    seg_bpms: list[float] = [float(bpm_values[0])]
-
-    cur_beat = 0.0
-    cur_ms = 0.0
-    cur_bpm = float(bpm_values[0])
-    for sb, sv in zip(bpm_beats.tolist(), bpm_values.tolist()):
-        sv_f = float(sv)
-        if sb > cur_beat:
-            cur_ms += (sb - cur_beat) * 60_000.0 / cur_bpm
-            cur_beat = float(sb)
-            seg_beats.append(cur_beat)
-            seg_ms.append(cur_ms)
-            seg_bpms.append(sv_f)
-        else:
-            # Segment at beat 0 overrides the initial segment's BPM.
-            seg_bpms[-1] = sv_f
-        cur_bpm = sv_f
-
-    return (
-        np.asarray(seg_ms, dtype=np.float64),
-        np.asarray(seg_beats, dtype=np.float64),
-        np.asarray(seg_bpms, dtype=np.float64),
-    )
-
-
-def beat_and_bpm_at_times(
-    bpm_beats: np.ndarray,
-    bpm_values: np.ndarray,
-    times_ms: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Invert the piecewise-constant BPM track to get exact (beats, bpm) at `times_ms`."""
-    t = np.asarray(times_ms, dtype=np.float64)
-    if (t < 0).any():
-        raise ValueError("times_ms must be non-negative")
-    seg_ms, seg_beats, seg_bpms = _bpm_segments(bpm_beats, bpm_values)
-    idx = np.searchsorted(seg_ms, t, side="right") - 1
-    idx = np.clip(idx, 0, len(seg_ms) - 1)
-    bpms = seg_bpms[idx]
-    beats = seg_beats[idx] + (t - seg_ms[idx]) * bpms / 60_000.0
-    return beats, bpms
 
 
 def _initial_hold_state(ev: ChartEvents, start_ms: float) -> tuple[list[bool], list[int]]:
@@ -251,8 +205,7 @@ def rasterize_window(
     # Track where an open hold started in frame coordinates (-1 means active before frame 0).
     hold_from_frame = [-1 if h else -2 for h in holding]
 
-    lo = int(np.searchsorted(ev.times_ms, start_ms, side="left")) if len(ev) > 0 else 0
-    hi = int(np.searchsorted(ev.times_ms, actual_end_ms, side="left")) if len(ev) > 0 else 0
+    lo, hi = event_bounds_ms(ev, start_ms, actual_end_ms)
 
     if hi > lo:
         win_lanes = ev.lanes[lo:hi]
@@ -358,10 +311,12 @@ def extract_bar_passages(
     # so events sitting exactly on a bar boundary (and beat-0 charts) are covered cleanly.
     while start_beat <= max_beat:
         end_beat = start_beat + win_beats
-        start_ms = time_at_beat(ev, start_beat)
-        end_ms = time_at_beat(ev, end_beat)
-        lo = int(np.searchsorted(ev.times_ms, start_ms, side="left"))
-        hi = int(np.searchsorted(ev.times_ms, end_ms, side="left"))
+        b_start = resolve_beat_boundary(ev, start_beat)
+        b_end = resolve_beat_boundary(ev, end_beat)
+        start_ms = b_start.time_ms
+        end_ms = b_end.time_ms
+        lo = b_start.event_idx
+        hi = b_end.event_idx
         if hi > lo:
             onset_mask = ((ev.lanes[lo:hi] & (TAP | HOLD_START | HOLD_END)) != 0).any(axis=1)
             n_active = int(onset_mask.sum())

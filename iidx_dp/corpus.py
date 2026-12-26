@@ -15,6 +15,8 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from iidx_dp.beat_time import time_at_beat as _beat_time_at_beat
+
 SCHEMA_VERSION = 1
 RAW_DP_LANES = 16
 HAND_LANES = 8
@@ -367,26 +369,7 @@ def slice_events(ev: ChartEvents, start_idx: int, end_idx: int) -> ChartEvents:
 
 def time_at_beat(ev: ChartEvents, beat: float) -> float:
     """Integrate (bpm_beats, bpm_values) to get wall-clock milliseconds at `beat`."""
-    if beat < 0 or not np.isfinite(beat):
-        raise ValueError(f"beat must be finite and >= 0, got {beat!r}")
-    if len(ev.bpm_beats) == 0:
-        raise ValueError(f"chart {ev.chart_id!r} has an empty BPM track")
-    if beat == 0.0:
-        return 0.0
-
-    # Segment 0 applies starting at beat 0 even if bpm_beats[0] > 0.
-    total_ms = 0.0
-    prev_beat = 0.0
-    current_bpm = float(ev.bpm_values[0])
-    for seg_beat, seg_bpm in zip(ev.bpm_beats.tolist(), ev.bpm_values.tolist()):
-        if seg_beat >= beat:
-            break
-        if seg_beat > prev_beat:
-            total_ms += (seg_beat - prev_beat) * 60_000.0 / current_bpm
-            prev_beat = seg_beat
-        current_bpm = float(seg_bpm)
-    total_ms += (beat - prev_beat) * 60_000.0 / current_bpm
-    return total_ms
+    return _beat_time_at_beat(ev, beat)
 
 
 class Corpus:

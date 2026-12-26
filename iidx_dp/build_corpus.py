@@ -47,6 +47,7 @@ from .corpus import (
     sha256_file,
     validate_hold_state,
 )
+from .beat_time import integrate_bpm_ms
 from .parse_ereter import (
     _auto_discover,
     _read_html,
@@ -152,6 +153,16 @@ def decode_iidx_dense(
         raise ValueError("Dense BPM column contains zero")
 
     lane_data = [_lane_notes(arr[:, col], col) for col in range(RAW_DP_LANES)]
+    bpm_change_rows = np.concatenate([[0], np.flatnonzero(np.diff(bpm_x100)) + 1])
+    bpm_beats = (bpm_change_rows / ROWS_PER_BEAT).astype(np.float64)
+    bpm_values = (bpm_x100[bpm_change_rows].astype(np.float64)) / 100.0
+    total_ms = float(
+        integrate_bpm_ms(
+            bpm_beats,
+            bpm_values,
+            np.array([len(arr) / ROWS_PER_BEAT], dtype=np.float64),
+        )[0]
+    )
     active_rows = sorted(
         {
             r
@@ -159,13 +170,6 @@ def decode_iidx_dense(
             for r in taps + [endpoint for s, e, _ in holds for endpoint in (s, e)]
         }
     )
-    row_times = np.concatenate([[0.0], np.cumsum(125_000.0 / bpm_x100.astype(np.float64))])
-    total_ms = float(row_times[-1])
-
-    bpm_change_rows = np.concatenate([[0], np.flatnonzero(np.diff(bpm_x100)) + 1])
-    bpm_beats = (bpm_change_rows / ROWS_PER_BEAT).astype(np.float64)
-    bpm_values = (bpm_x100[bpm_change_rows].astype(np.float64)) / 100.0
-
     if not active_rows:
         return (
             np.zeros((0, RAW_DP_LANES), dtype=np.uint8),
@@ -192,26 +196,9 @@ def decode_iidx_dense(
             if j > i + 1:
                 lanes[i + 1 : j, col] |= HOLD_ACTIVE | kind_bits
 
-    times_ms = row_times[rows_arr].astype(np.float64)
     beats = (rows_arr / ROWS_PER_BEAT).astype(np.float64)
+    times_ms = integrate_bpm_ms(bpm_beats, bpm_values, beats)
     return lanes, times_ms, beats, bpm_beats, bpm_values, total_ms
-
-
-def _integrate_bpm_ms(bpm_beats: np.ndarray, bpm_values: np.ndarray, target_beat: float) -> float:
-    if target_beat <= 0.0:
-        return 0.0
-    total = 0.0
-    prev = 0.0
-    cur_bpm = float(bpm_values[0])
-    for seg_beat, seg_bpm in zip(bpm_beats.tolist(), bpm_values.tolist()):
-        if seg_beat >= target_beat:
-            break
-        if seg_beat > prev:
-            total += (seg_beat - prev) * 60_000.0 / cur_bpm
-            prev = seg_beat
-        cur_bpm = float(seg_bpm)
-    total += (target_beat - prev) * 60_000.0 / cur_bpm
-    return total
 
 
 def decode_bms_events_json(
@@ -273,9 +260,15 @@ def decode_bms_events_json(
     bpm_values = np.array([p[1] for p in bpm_pairs], dtype=np.float64)
 
     total_beats = float(meta.get("total_beats") or 0.0)
-    total_ms = _integrate_bpm_ms(bpm_beats, bpm_values, total_beats)
-    if len(times_ms):
-        total_ms = max(total_ms, float(times_ms[-1]))
+    total_ms = (
+        float(
+            integrate_bpm_ms(
+                bpm_beats, bpm_values, np.array([total_beats], dtype=np.float64)
+            )[0]
+        )
+        if total_beats > 0.0
+        else 0.0
+    )
     return lanes, times_ms, beats, bpm_beats, bpm_values, total_ms
 
 
