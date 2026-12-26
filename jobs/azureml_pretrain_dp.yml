@@ -1,7 +1,16 @@
-# Replace asset, environment and compute placeholders in a local copy.
-# Override inputs.seed, inputs.h3_checkpoint and inputs.steps for each run.
+# Sanitized Azure ML command job template for Stage 2 two-hand DP fusion pretraining.
+# Replace all <PLACEHOLDER> values in a local copy; never commit real cloud IDs.
+# Override inputs.seed, inputs.h3_checkpoint, inputs.steps, inputs.eval_every, or inputs.amp per run.
+#
+# Example 3-seed submission (controlled 30k-step + AMP retrain, paired with H3 seed):
+#   az ml job create -f jobs/azureml_pretrain_dp.yml \
+#     --resource-group <RESOURCE_GROUP> --workspace-name <WORKSPACE> \
+#     --set display_name="iidx-dp-fusion-30k-seed42" \
+#     --set inputs.seed=42 \
+#     --set inputs.h3_checkpoint.path="azureml:<H3_CKPT_ASSET>:<H3_CKPT_VERSION>"
 $schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
 type: command
+display_name: iidx-dp-fusion-30k-seed42
 experiment_name: iidx-dp-event-fusion
 code: ..
 command: >-
@@ -20,10 +29,11 @@ command: >-
   --n-layers 3
   --heads 6
   --dropout 0.1
-  --eval-every 500
+  --eval-every ${{inputs.eval_every}}
   --val-crops 256
   --hold-val-crops 64
   --async-val-crops 64
+  --amp ${{inputs.amp}}
   --device cuda
 inputs:
   corpus:
@@ -35,7 +45,9 @@ inputs:
     path: azureml:<H3_CKPT_ASSET>:<H3_CKPT_VERSION>
     mode: download
   seed: 42
-  steps: 10000
+  steps: 30000
+  eval_every: 1000
+  amp: auto
 outputs:
   run_dir:
     type: uri_folder

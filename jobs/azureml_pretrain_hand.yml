@@ -1,7 +1,17 @@
-# Replace asset, environment and compute placeholders in a local copy.
-# Override inputs.variant, inputs.seed and inputs.steps for each run.
+# Sanitized Azure ML command job template for Stage 1 single-hand H3 pretraining.
+# Replace all <PLACEHOLDER> values in a local copy; never commit real cloud IDs.
+# Override inputs.variant, inputs.seed, inputs.steps, inputs.eval_every, or inputs.amp per run.
+#
+# Example 3-seed submission (controlled 30k-step + AMP retrain):
+#   for s in 42 43 44; do
+#     az ml job create -f jobs/azureml_pretrain_hand.yml \
+#       --resource-group <RESOURCE_GROUP> --workspace-name <WORKSPACE> \
+#       --set display_name="iidx-dp-h3-30k-seed${s}" \
+#       --set inputs.seed="${s}"
+#   done
 $schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
 type: command
+display_name: iidx-dp-h3-30k-seed42
 experiment_name: iidx-dp-hand-mae
 code: ..
 command: >-
@@ -16,9 +26,10 @@ command: >-
   --warmup-steps 500
   --min-lr-ratio 0.05
   --timing-weight 10.0
-  --eval-every 500
+  --eval-every ${{inputs.eval_every}}
   --val-crops 256
   --hold-val-crops 64
+  --amp ${{inputs.amp}}
   --device cuda
 inputs:
   corpus:
@@ -27,7 +38,9 @@ inputs:
     mode: download
   variant: H3
   seed: 42
-  steps: 10000
+  steps: 30000
+  eval_every: 1000
+  amp: auto
 outputs:
   run_dir:
     type: uri_folder

@@ -1,0 +1,104 @@
+# Sanitized Azure ML v2 pipeline template: Stage 1 (H3) -> Stage 2 (DPFusion)
+# Controlled 30k-step + AMP retrain (architecture and sampling matched to Run 8 / Run 9).
+# Replace all <PLACEHOLDER> values in a local copy; never commit real cloud IDs.
+#
+# Example 3-seed submission (run with seeds 42, 43, 44):
+#   for s in 42 43 44; do
+#     az ml job create -f jobs/azureml_pipeline_backbone_retrain.yml \
+#       --resource-group <RESOURCE_GROUP> --workspace-name <WORKSPACE> \
+#       --set display_name="iidx-dp-backbone-retrain-30k-seed${s}" \
+#       --set inputs.seed="${s}"
+#   done
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+type: pipeline
+display_name: iidx-dp-backbone-retrain-30k-seed42
+experiment_name: iidx-dp-backbone-retrain
+settings:
+  default_compute: azureml:<COMPUTE_CLUSTER>
+  continue_on_step_failure: false
+inputs:
+  corpus:
+    type: uri_folder
+    path: azureml:<DATA_ASSET>:<DATA_VERSION>
+    mode: download
+  seed: 42
+  h3_steps: 30000
+  dp_steps: 30000
+  eval_every: 1000
+  amp: auto
+outputs:
+  h3_run_dir:
+    type: uri_folder
+    mode: rw_mount
+  dp_run_dir:
+    type: uri_folder
+    mode: rw_mount
+jobs:
+  stage1_h3:
+    type: command
+    code: ..
+    environment: azureml:<ENVIRONMENT>:<ENV_VERSION>
+    resources:
+      instance_count: 1
+    inputs:
+      corpus: ${{parent.inputs.corpus}}
+      seed: ${{parent.inputs.seed}}
+      steps: ${{parent.inputs.h3_steps}}
+      eval_every: ${{parent.inputs.eval_every}}
+      amp: ${{parent.inputs.amp}}
+    outputs:
+      run_dir: ${{parent.outputs.h3_run_dir}}
+    command: >-
+      python -m iidx_dp.pretrain_hand
+      --corpus "${{inputs.corpus}}"
+      --out-dir "${{outputs.run_dir}}"
+      --variant H3
+      --seed ${{inputs.seed}}
+      --steps ${{inputs.steps}}
+      --batch-size 32
+      --lr 3e-4
+      --warmup-steps 500
+      --min-lr-ratio 0.05
+      --timing-weight 10.0
+      --eval-every ${{inputs.eval_every}}
+      --val-crops 256
+      --hold-val-crops 64
+      --amp ${{inputs.amp}}
+      --device cuda
+  stage2_dp:
+    type: command
+    code: ..
+    environment: azureml:<ENVIRONMENT>:<ENV_VERSION>
+    resources:
+      instance_count: 1
+    inputs:
+      corpus: ${{parent.inputs.corpus}}
+      h3_run_dir: ${{parent.jobs.stage1_h3.outputs.run_dir}}
+      seed: ${{parent.inputs.seed}}
+      steps: ${{parent.inputs.dp_steps}}
+      eval_every: ${{parent.inputs.eval_every}}
+      amp: ${{parent.inputs.amp}}
+    outputs:
+      run_dir: ${{parent.outputs.dp_run_dir}}
+    command: >-
+      python -m iidx_dp.pretrain_dp
+      --corpus "${{inputs.corpus}}"
+      --h3-checkpoint "${{inputs.h3_run_dir}}/best.pt"
+      --out-dir "${{outputs.run_dir}}"
+      --seed ${{inputs.seed}}
+      --steps ${{inputs.steps}}
+      --batch-size 32
+      --lr 3e-4
+      --warmup-steps 500
+      --min-lr-ratio 0.05
+      --timing-weight 10.0
+      --d-model 192
+      --n-layers 3
+      --heads 6
+      --dropout 0.1
+      --eval-every ${{inputs.eval_every}}
+      --val-crops 256
+      --hold-val-crops 64
+      --async-val-crops 64
+      --amp ${{inputs.amp}}
+      --device cuda
