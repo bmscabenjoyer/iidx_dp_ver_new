@@ -332,3 +332,74 @@ similarity claim follows from these nine probes.
   - **Gate 1 & Gate 2 passed cleanly across 3 seeds:** Trained Stage 2 `DPFusionModel` (`final`) beat frozen `H3` on every reconstruction metric (notably `scratch_ap +0.0755`, `hold_val with_hold +0.0405`, `with_opp_hold +0.0351`, `async_val +0.0304`, `timing MAE -2.11 to -2.94 ms`), improved `dp_coord_only` retrieval by `+0.0229` MRR over random-2H (`0.4354 → 0.4583`), and lifted `factorized` 2H retrieval to **`0.5022 ± .0029`** (`+0.0431` over `hand_only`, `+0.0400` over `hand_plus_explicit`, `+0.0178` over random-DP `factorized`, with `15/15` on `DPProbes5` and exact `1.0000` mirror invariance).
   - **Qualitative visual inspection (non-test only, gitignored):** Built a 10-category `val` physical-`ms` Top-5 NN gallery (`runs/nn_preview_run9_dp_2h/nn_gallery.html`) comparing `Stage 2` vs. `Run 3` grid 2H (showing `Run 3` still exhibited BPM lock-in on `7/10` queries while `Stage 2` matched density, holds, and 2H coordination smoothly across BPM), and cached a 4-axis interactive DP12 search index (`runs/dp12_search_index_run9/`, `622` non-test `train+val` DP12 charts / `26,019` passages, splitting `dp_explicit` into `dp_hold` 16d + `dp_sync` 8d; `test` sealed).
   - **Keep experimental** on `exp/dp-event-fusion` until **Gate 3 (Tier 3 blind 2H SVG A/B on physical `ms` axis: Stage 2 Event DP `final factorized` vs. adopted `Run 3` grid 2H)** validates real human two-hand play-feel.
+
+### Run 10 — Controlled 30k-Step + AMP Backbone Retrain: Stage 1 `H3` & Stage 2 `DPFusion` (`exp/backbone-retrain` @ `4567bad`, 2026-12-26)
+
+- **ID / Branch:** `exp/backbone-retrain` (`4567bad`, branched from `exp/dp-event-fusion` @ `5364955`)
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), IIDX DP10–12 `train`/`val` only (`test` strictly sealed)
+- **Change & Hypothesis:** Controlled single-variable training-budget extension over Run 8 (`H3`, `10k` FP32) and Run 9 (`DPFusion`, `10k` FP32): extend both stages to **`30,000` optimizer steps** (`eval_every=1000`, `warmup_steps=500`, cosine decay `min_lr_ratio=0.05`) with `--amp auto` (resolved to CUDA `fp16` with `float32` losses, `fp32` validation, and `GradScaler` skipped-step accounting so all runs complete exact `30,000` optimizer updates). Model architecture, sampling, masking, batch size (`32`), `lr` (`3e-4`), and validation sets are 100% matched to Run 8 / Run 9. Hypothesis: because 2/3 seeds in both Run 8 and Run 9 were still improving at step `10,000`, training to `30,000` steps will substantially improve reconstruction and downstream 1H/2H retrieval across all 3 seeds.
+- **Baseline:** Run 8 (`H3` `10k` FP32) and Run 9 (`DPFusion` `10k` FP32), paired 3 seeds (`42, 43, 44`).
+- **Seeds & Checkpoints:** `42, 43, 44`
+  - Stage 1 `H3` (`~51.5 min`/seed on remote T4 GPU, `amp_skipped`: `11 / 10 / 11`, best steps: `30000 / 30000 / 30000`): `runs/azure_run10_hand_mae_30k/seed{42,43,44}/named-outputs/run_dir/`
+  - Stage 2 `DPFusion` paired with each seed's Stage 1 `30k` `best.pt` (`~109 min`/seed, `amp_skipped`: `12 / 12 / 13`, best steps: `26000 / 30000 / 30000`; `seed42 best.pt` CPU parity verified: `val_objective 0.570372`, `key_ap 0.63881`, `timing_mae 42.8754 ms`): `runs/azure_run10_dp_fusion_30k/seed{42,43,44}/named-outputs/run_dir/`
+
+#### Stage 1 (`H3` 30k FP16 AMP) Results (Evidence Strictly Separated)
+
+- *Reconstruction on fixed `val` (`val_crops=256`, `hold_val=64`, 3-seed mean ± std; trajectory `val_obj`: `10k 0.6999 → 20k 0.6746 → 30k 0.6656`):*
+
+| Metric | Run 8 `H3` (`10k` FP32) | **Run 10 `H3` (`30k` FP16 AMP)** | Delta (`Run 10 - Run 8`) |
+| --- | ---: | ---: | ---: |
+| `val_objective` | `0.7030` | **`0.6656 ± .0010`** | **`-0.0374`** |
+| `val` `key_ap` | `0.5175 ± .0021` | **`0.5595 ± .0009`** | **`+0.0420`** |
+| `val` `scratch_ap` | `0.6526 ± .0033` | **`0.6687 ± .0061`** | **`+0.0161`** |
+| `val` `exact` | `22.34% ± .36%` | **`26.62% ± .08%`** | **`+4.28%p`** |
+| `hold_val` `key_ap` | `0.3941 ± .0149` | **`0.4158 ± .0041`** | **`+0.0217`** |
+| `timing` `KL` / `MAE (ms)` | `0.03415` / `53.47 ± .32` | **`0.03159 ± .0002`** / **`50.10 ± .55`** | **`-7.5%`** / **`-3.37 ms`** |
+| `timing_k1` `MAE (ms)` | `31.12 ± .18` | **`27.92 ± .45`** | **`-3.20 ms`** |
+
+- *Frozen 1H probes & full-`val` 1H retrieval (`iidx_dp.eval_hand_retrieval`, `375` charts / `29,907` eligible queries, `mid / ms_rate_resid`, `w_hold=0.25`, 3-seed mean ± std):*
+
+| Method | `Obs6 (/18)` | All (`29,907`) MRR / R@1 | Hold (`3,285`) MRR / R@1 | No-Hold (`26,622`) MRR / R@1 |
+| --- | :---: | :---: | :---: | :---: |
+| Run 8 `H3` `learned_only` (`10k`) | — | `0.3185 ± .0035` / `0.2538` | `0.3135 ± .0040` / `0.2456` | `0.3192 ± .0035` / `0.2549` |
+| **Run 10 `H3` `learned_only` (`30k`)** | — | **`0.3325 ± .0032` / `0.2666`** | **`0.3273 ± .0037` / `0.2594`** | **`0.3331 ± .0031` / `0.2675`** |
+| Run 8 `H3` `factorized` (`10k`) | `14/18` (`+0.132`) | `0.3242 ± .0034` / `0.2586` | `0.3743 ± .0037` / `0.2955` | `0.3181 ± .0035` / `0.2541` |
+| **Run 10 `H3` `factorized` (`30k`)** | **`14/18` (`+0.138`)** | **`0.3375 ± .0029` / `0.2710`** | **`0.3822 ± .0025` / `0.3055`** | **`0.3319 ± .0029` / `0.2667`** |
+
+#### Stage 2 (`DPFusion` 30k FP16 AMP) Results (Evidence Strictly Separated)
+
+- *Gate 1 — Reconstruction on fixed `val` masks (`DP_VAL_SEED=20261226`, 3-seed mean ± std; trajectory `val_obj`: `10k 0.6109 → 20k 0.5846 → 30k 0.5770`, best `0.5769 ± .0083`):*
+
+| Metric | Frozen `30k H3` alone | Run 9 DP (`10k` FP32) | **Run 10 DP (`30k` FP16 AMP)** | Delta (`vs. 30k H3` / `vs. Run 9`) |
+| --- | ---: | ---: | ---: | ---: |
+| `val` `key_ap` | `0.5755 ± .0015` | `0.5586 ± .0052` | **`0.6280 ± .0108`** | **`+0.0525`** / **`+0.0694`** |
+| `val` `scratch_ap` | `0.6629 ± .0053` | `0.7095 ± .0209` | **`0.8030 ± .0096`** | **`+0.1401`** / **`+0.0935`** |
+| `val` `exact` | `27.69% ± .11%` | `26.04% ± .63%` | **`33.73% ± 1.33%`** | **`+6.05%p`** / **`+7.69%p`** |
+| `val` `place_loss` | `0.9805 ± .0019` | `0.9927 ± .0072` | **`0.8988 ± .0145`** | **`-0.0817`** / **`-0.0939`** |
+| `hold_val` `with_hold key_ap` | `0.4672 ± .0309` | `0.4598 ± .0247` | **`0.5809 ± .0248`** | **`+0.1137`** / **`+0.1211`** |
+| `hold_val` `with_opp_hold key_ap` | `0.5581 ± .0218` | `0.5541 ± .0071` | **`0.5780 ± .0160`** | **`+0.0199`** / **`+0.0239`** |
+| `async_val` `key_ap` / `exact` | `0.5483` / `21.83%` | `0.5239` / `21.08%` | **`0.5998`** / **`28.86%`** | **`+0.0515`** / **`+0.0759`** |
+| `timing` `KL` / `MAE (ms)` | `0.0304` / `47.00` | `0.0310` / `48.22` | **`0.0255`** / **`42.53 ± .26`** | **`-4.48 ms`** / **`-5.69 ms`** |
+| `timing_k1` `KL` / `MAE (ms)` | `0.0200` / `29.35` | `0.0204` / `30.58` | **`0.0156`** / **`24.22 ± .88`** | **`-5.13 ms`** / **`-6.36 ms`** |
+| `irregular` `KL` / `MAE (ms)` | `0.0517` / `66.22` | `0.0526` / `67.44` | **`0.0435`** / **`60.08 ± .54`** | **`-6.15 ms`** / **`-7.36 ms`** |
+| `async_val` `timing MAE (ms)` | `53.49 ± .86` | `52.80 ± 1.34` | **`47.40 ± 1.45`** | **`-6.09 ms`** / **`-5.40 ms`** |
+
+- *Gate 2 — Controlled 2H Probes (`iidx_dp.eval_dp_probes`) & Full-`val` 2H Retrieval (`iidx_dp.eval_dp_retrieval`, `final` layer, `375` charts / `14,918` eligible queries, 3 seeds `42/43/44`):*
+  - *Exact single-pass mirror invariance:* `mirror_min_cos = 1.000000` on every axis (`hand_pattern`, `dp_coord`, `dp_explicit`, `factorized`) across all 3 seeds.
+
+| Model / Method (`final`, 3 seeds) | `DPProbes5` | All (`14,918`) MRR / R@1 | Hold (`2,259`) MRR / R@1 | No-Hold (`12,659`) MRR / R@1 | Async (`14,748`) MRR |
+| --- | :---: | :---: | :---: | :---: | ---: |
+| Run 9 `hand_only` (`10k`) | `8/15` (`+0.072`) | `0.4591 ± .0072` / `0.3803` | `0.4696 ± .0096` / `0.3903` | `0.4572 ± .0070` / `0.3785` | `0.4573` |
+| **Run 10 `hand_only` (`30k`)** | **`10/15` (`+0.059`)** | **`0.4845 ± .0070` / `0.4063`** | **`0.4952 ± .0091` / `0.4139`** | **`0.4825 ± .0066` / `0.4050`** | **`0.4825`** |
+| Run 9 `hand_plus_explicit` (`10k`) | — | `0.4622 ± .0065` / `0.3836` | `0.5624 ± .0051` / `0.4804` | `0.4443 ± .0068` / `0.3664` | `0.4606` |
+| **Run 10 `hand_plus_explicit` (`30k`)** | — | **`0.4819 ± .0039` / `0.4031`** | **`0.5749 ± .0040` / `0.4933`** | **`0.4654 ± .0039` / `0.3871`** | **`0.4803`** |
+| Run 9 `dp_coord_only` (`10k`) | `9/15` (`+0.031`) | `0.4583 ± .0015` / `0.3824` | `0.4401 ± .0023` / `0.3631` | `0.4615 ± .0016` / `0.3858` | `0.4564` |
+| **Run 10 `dp_coord_only` (`30k`)** | **`11/15` (`+0.047`)** | **`0.4916 ± .0035` / `0.4188`** | **`0.4752 ± .0071` / `0.3996`** | **`0.4946 ± .0028` / `0.4222`** | **`0.4898`** |
+| Run 9 `factorized` (`10k`) | `15/15` (`+0.192`) | `0.5022 ± .0029` / `0.4243` | `0.5828 ± .0015` / `0.4990` | `0.4879 ± .0033` / `0.4109` | `0.5008` |
+| **Run 10 `factorized` (`30k`)** | **`15/15` (`+0.192`)** | **`0.5261 ± .0024` / `0.4502`** | **`0.5994 ± .0026` / `0.5178`** | **`0.5130 ± .0024` / `0.4382`** | **`0.5246`** |
+
+- *Human evaluation:* Not yet run on Run 10 checkpoints.
+- **Takeaways & Decision:**
+  - Extending training from `10k → 30k` steps under FP16 AMP produced large, low-variance gains across all 3 seeds in both stages (`~40%` wall-clock speedup per step vs. FP32 with zero numerical instability).
+  - Crucially, Stage 2's cross-hand gain over frozen `H3` **doubled** at `30k` (`key_ap +0.0236 → +0.0525`, `scratch_ap +0.0755 → +0.1401`, `exact +2.80%p → +6.05%p`, `timing MAE -2.11 → -4.48 ms`), and `dp_coord_only` (`0.4916` MRR) now outperforms both `hand_only` (`0.4845`) and `hand_plus_explicit` (`0.4819`) on All/No-Hold/Async `val` retrieval.
+  - **Preferred experimental backbone** (`runs/azure_run10_dp_fusion_30k/seed{42,43,44}/named-outputs/run_dir/best.pt`) for downstream segmentation, DP12 search index rebuild, and difficulty feature caching (`exp/dp-difficulty`). Keep on `exp/backbone-retrain` until downstream difficulty/search validation and `main` consolidation.
