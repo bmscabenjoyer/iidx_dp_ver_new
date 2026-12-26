@@ -118,6 +118,48 @@ class TestTrainDifficulty(unittest.TestCase):
             self.assertTrue(np.isfinite(res["cv_mean"]["hc_mae"]), f"{variant} non-finite CV MAE")
             self.assertTrue(np.isfinite(res["val_ensemble_metrics"]["hc_mae"]), f"{variant} non-finite val MAE")
 
+    def test_edge_cases_group_count_missing_gauge_and_a1_export(self) -> None:
+        # Fewer distinct song groups than n_folds must raise ValueError.
+        small = [_dummy_cache_chart(i, f"g{i % 2}") for i in range(6)]
+        with self.assertRaises(ValueError):
+            make_song_group_folds(small, n_folds=3)
+
+        # B0 and B2 must tolerate a gauge with zero labels and an all-unlabeled minibatch.
+        charts = [_dummy_cache_chart(i, f"g{i}") for i in range(9)]
+        for ch in charts:
+            ch.labels["exh"] = float("nan")
+        charts[0].labels.update({k: float("nan") for k in charts[0].labels})
+        res_b0 = run_cv_experiment("B0", charts, n_folds=3)
+        self.assertTrue(np.isfinite(res_b0["cv_mean"]["hc_mae"]))
+        self.assertTrue(np.isnan(res_b0["cv_mean"]["exh_mae"]))
+
+        res_b2 = run_cv_experiment("B2", charts, n_folds=3, seeds=(42,), epochs=2, batch_size=1, patience=2)
+        self.assertTrue(np.isfinite(res_b2["cv_mean"]["hc_mae"]))
+
+        # A1 details export must match original sub-unit timeline length.
+        import json
+        from pathlib import Path
+        import tempfile
+
+        charts_full = [_dummy_cache_chart(i, f"g{i}") for i in range(9)]
+        val_full = [_dummy_cache_chart(100 + i, f"vg{i}", split="val") for i in range(2)]
+        with tempfile.TemporaryDirectory() as td:
+            run_cv_experiment(
+                "A1",
+                charts_full,
+                val_charts=val_full,
+                n_folds=3,
+                seeds=(42,),
+                epochs=2,
+                batch_size=3,
+                patience=2,
+                save_dir=Path(td),
+            )
+            det = json.loads((Path(td) / "A1_val_details.json").read_text(encoding="utf-8"))["charts"][0]
+            self.assertEqual(len(det["d_t"]), len(det["subunit_start_ms"]))
+            self.assertEqual(len(det["trajectories"]["hc"]), len(det["subunit_start_ms"]))
+            self.assertEqual(len(det["segment_rollup"]), len(det["segments"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,6 +59,10 @@ def make_song_group_folds(
     for idx, ch in enumerate(charts):
         gid = ch.song_group_id or ch.chart_id
         groups.setdefault(gid, []).append(idx)
+    if n_folds > len(groups):
+        raise ValueError(
+            f"n_folds={n_folds} exceeds distinct song_group_id count ({len(groups)})"
+        )
     ordered = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     fold_bins: list[list[int]] = [[] for _ in range(n_folds)]
     for _, idxs in ordered:
@@ -221,6 +225,9 @@ def _fit_predict_b0_fold(
     for g in GAUGE_NAMES:
         y = np.array([ch.labels.get(g, np.nan) for ch in tr_charts], dtype=np.float64)
         ok = np.isfinite(y)
+        if not bool(ok.any()):
+            preds[g] = np.full(len(va_charts), np.nan, dtype=np.float64)
+            continue
         w = np.linalg.solve(a_tr[ok].T @ a_tr[ok] + reg, a_tr[ok].T @ y[ok])
         preds[g] = (a_va @ w).astype(np.float64)
     return preds
@@ -232,6 +239,7 @@ def build_variant_model(
     c_hand: int,
     c_dp: int,
     d_exp: int,
+    bisect_steps: int = 18,
 ) -> tuple[nn.Module, bool]:
     """Instantiate `(model, collapse_to_segments)` for a named experiment variant."""
     collapse = variant == "A1"
@@ -257,7 +265,7 @@ def build_variant_model(
     if variant == "B2":
         return AnalyticalPoolingBaseline(scorer), collapse
     use_stamina = variant == "M1"
-    sim = DifferentiableGaugeSimulator(use_stamina=use_stamina)
+    sim = DifferentiableGaugeSimulator(use_stamina=use_stamina, bisect_steps=bisect_steps)
     return SegmentedDifficultySystem(scorer, sim), collapse
 
 
@@ -315,23 +323,35 @@ def predict_charts(
             deff_np = out.d_eff.cpu().numpy()
             fat_np = out.fatigue.cpu().numpy()
             for i, ch in enumerate(sub):
-                t = len(ch.n_judged) if not collapse_to_segments else len(ch.segments)
-                d_row = d_np[i, :t]
-                deff_row = deff_np[i, :t]
-                fat_row = fat_np[i, :t]
+                if collapse_to_segments:
+                    uniq_segs = np.unique(ch.subunit_segment_idx)
+                    seg_pos = np.searchsorted(uniq_segs, ch.subunit_segment_idx)
+                    n_s = len(uniq_segs)
+                    d_row = d_np[i, :n_s][seg_pos]
+                    deff_row = deff_np[i, :n_s][seg_pos]
+                    fat_row = fat_np[i, :n_s][seg_pos]
+                    trajs = (
+                        {
+                            g: out.trajectories[g][i, :n_s].cpu().numpy()[seg_pos].tolist()
+                            for g in SIM_GAUGE_NAMES
+                        }
+                        if out.trajectories is not None
+                        else None
+                    )
+                else:
+                    t = len(ch.n_judged)
+                    d_row = d_np[i, :t]
+                    deff_row = deff_np[i, :t]
+                    fat_row = fat_np[i, :t]
+                    trajs = (
+                        {g: out.trajectories[g][i, :t].cpu().numpy().tolist() for g in SIM_GAUGE_NAMES}
+                        if out.trajectories is not None
+                        else None
+                    )
                 s_stars = {g: float(out.s_star[g][i].item()) for g in SIM_GAUGE_NAMES}
                 pred_i = {g: float(out.pred[g][i].item()) for g in GAUGE_NAMES}
-                trajs = (
-                    {g: out.trajectories[g][i, :t].cpu().numpy().tolist() for g in SIM_GAUGE_NAMES}
-                    if out.trajectories is not None
-                    else None
-                )
-                seg_rollup = (
-                    rollup_segment_difficulties(
-                        d_row, ch.n_judged, ch.subunit_segment_idx, ch.is_rest, len(ch.segments)
-                    )
-                    if not collapse_to_segments
-                    else []
+                seg_rollup = rollup_segment_difficulties(
+                    d_row, ch.n_judged, ch.subunit_segment_idx, ch.is_rest, len(ch.segments)
                 )
                 details.append(
                     {
@@ -367,6 +387,7 @@ def train_one_fold(
     scorer_lr: float = 1e-3,
     sim_lr: float = 5e-3,
     patience: int = 25,
+    bisect_steps: int = 18,
     device: str = "cpu",
 ) -> tuple[nn.Module, FoldScaler, bool, dict[str, np.ndarray], int]:
     """Train one CV fold with train-fold-only scaling and fold-val early stopping."""
@@ -381,7 +402,9 @@ def train_one_fold(
     c_hand = tr_charts[0].h_1p.shape[1]
     c_dp = tr_charts[0].d_1p.shape[1]
     d_exp = tr_charts[0].x_exp.shape[1]
-    model, collapse = build_variant_model(variant, c_hand=c_hand, c_dp=c_dp, d_exp=d_exp)
+    model, collapse = build_variant_model(
+        variant, c_hand=c_hand, c_dp=c_dp, d_exp=d_exp, bisect_steps=bisect_steps
+    )
     model.to(device)
 
     opt = _make_optimizer(model, scorer_lr=scorer_lr, sim_lr=sim_lr)
@@ -406,6 +429,8 @@ def train_one_fold(
             batch, targets, masks = scaler.collate(
                 sub, device=device, collapse_to_segments=collapse
             )
+            if not any(bool(m.any()) for m in masks.values()):
+                continue
             opt.zero_grad(set_to_none=True)
             _, out = model(batch)
             loss, _ = multi_gauge_loss(
@@ -415,6 +440,8 @@ def train_one_fold(
                 scaler.target_std,
                 cal_reg=model.calibration_reg_loss(),
             )
+            if not loss.requires_grad:
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -459,6 +486,7 @@ def run_cv_experiment(
     epochs: int = 100,
     batch_size: int = 32,
     patience: int = 25,
+    bisect_steps: int = 18,
     device: str = "cpu",
     save_dir: Path | None = None,
 ) -> dict:
@@ -512,6 +540,7 @@ def run_cv_experiment(
                 epochs=epochs,
                 batch_size=batch_size,
                 patience=patience,
+                bisect_steps=bisect_steps,
                 device=device,
             )
             best_epochs.append(ep)
@@ -708,11 +737,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--patience", type=int, default=25)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--patience", type=int, default=20)
+    parser.add_argument("--bisect-steps", type=int, default=18)
+    parser.add_argument("--num-threads", type=int, default=0)
     parser.add_argument("--eval-val", action="store_true", help="Evaluate locked CV ensemble on untouched val.")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args(argv)
+    if args.num_threads > 0:
+        torch.set_num_threads(args.num_threads)
 
     charts, cache_meta = load_feature_cache(args.cache_dir)
     train_charts = [ch for ch in charts if ch.split == "train"]
@@ -740,6 +773,7 @@ def main(argv: list[str] | None = None) -> None:
             epochs=args.epochs,
             batch_size=args.batch_size,
             patience=args.patience,
+            bisect_steps=args.bisect_steps,
             device=args.device,
             save_dir=out_dir if args.eval_val else None,
         )
