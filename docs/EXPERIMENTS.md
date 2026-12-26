@@ -413,3 +413,53 @@ similarity claim follows from these nine probes.
   - *Small-sample MLP sensitivity (`n = 494`):* Adding 14 sparse explicit inputs (`40 → 54`) into `SegmentLocalDifficultyScorer` nearly tripled cross-seed variance (`±0.0058 → ±0.0167`) and systematically hurt peak-sensitive `EXH` (`+0.0165`) across all 3 seeds.
   - *Rare-event & low-signal limits of direct penalty/scaling tweaks:* `exp_std_floor=0.25` (`S2`) over-damped real sparse pattern spikes (`+0.0246`); `stamina` on `A2` (`S1`) added variance without improving `HC`/`EXH`; and adding 2 additive chart-level soflan scalars (`S4`) affected only `27–45/494` charts (`5–9%`) and yielded statistically flat CV (`+0.0005`, slight `HC ρ +0.0012`).
   - **Decision:** Reject `S1`–`S4`, keep `Run 10 A2` (`30030bb`, CV `0.8164`, untouched `val` `0.689`) as the active difficulty model on `exp/dp-difficulty`, and do not spend untouched `val` on non-improving candidates. Clean working tree confirmed at `30030bb`.
+
+### Run 12: 30k-Step AMP Backbone Evaluation in Schema-v2 Search & Unbiased Difficulty Pipelines (`exp/dp-difficulty`)
+
+- **ID / Branch:** `exp/dp-difficulty` (evaluating `exp/backbone-retrain` @ `2ba244a` 30k-step FP16 AMP Stage 1 `H3` + Stage 2 `DPFusion` checkpoints against Run 9 10k-step FP32 checkpoints with zero code changes)
+- **Date:** `2026-12-26`
+- **Data / Fingerprint:** `v1_dp10_dp12_bms_ereter_20261223` (`22f5589bd125...`), non-test IIDX DP12 only (`train = 494`, `val = 128`, total `622` charts; `test = 143` strictly sealed).
+- **Change & Hypothesis:** Swap only the frozen Stage 1 + Stage 2 event backbone from Run 9 (`10k` FP32, `runs/azure_run9_dp_fusion/seed42/named-outputs/run_dir/best.pt`) to the 30k-step FP16 AMP retrain (`runs/azure_run10_dp_fusion_30k/seed42/named-outputs/run_dir/best.pt`, `step=26000`, `1,556,788` params, weights saved in `float32`, fresh checkpoint-hashed `train`-only calibrators). Hypothesis: stronger 30k Stage 1/2 representations (`exp/backbone-retrain` 3-seed `val` 2H retrieval `factorized` MRR `0.5022 → 0.5261`, `dp_coord_only` `0.4583 → 0.4916`) transfer directly into both schema-v2 interactive DP12 search and downstream `A2` difficulty estimation.
+- **Baseline:** Run 9 `10k` `seed42/best.pt` rebuilt under the exact same schema-v2 search index, schema-v2 `float64` difficulty feature cache, and unbiased `--cv-protocol inner` protocol (eliminating schema-v1 and `outer_early_stop` confounders).
+- **Seeds:** Backbone `seed 42` for schema-v2 search indices and feature caches; difficulty CV seeds `42, 43, 44` × song-grouped 5-fold CV (`epochs=60`, `batch_size=64`, `patience=15`, `bisect_steps=16`, `--cv-protocol inner`).
+- **Results (strictly separated by evidence type):**
+  - *Schema-v2 DP12 `val` search proxy (`train+val` `622`-chart pool, `val` DP12 queries, `|Δlog BPM| <= 0.10`, `min_events >= 16`, exact unrounded `float32` `SearchIndex.score_query` parity `< 1e-6`, `runs/eval_search_10k_vs_30k_val_dp12.json`):*
+
+| Cohort / Mode (`seed42`) | Subset (`n_10k / n_30k`) | MRR (`10k → 30k`) | Δ MRR | R@1 (`10k → 30k`) | R@5 (`10k → 30k`) |
+| --- | --- | :---: | ---: | :---: | :---: |
+| Fixed 4-bar / `split_4axis` (UI default) | `all` (`5,240 / 5,240`) | `0.4194 → 0.4425` | **`+0.0231`** | `0.3456 → 0.3693` | `0.4937 → 0.5229` |
+| └ `hold` / `no_hold` / `high_async` | `915` / `4,325` / `2,306` | `0.4307→0.4497` / `0.4170→0.4410` / `0.3754→0.3983` | `+0.0190` / `+0.0240` / **`+0.0230`** | `+1.75` / `+2.50` / `+2.47%p` | `+2.84` / `+2.94` / `+2.82%p` |
+| Fixed 4-bar / `combined_3axis` | `all` (`5,240 / 5,240`) | `0.4166 → 0.4374` | `+0.0207` | `0.3426 → 0.3647` | `0.4918 → 0.5137` |
+| Fixed 4-bar / `dp_coord_only` | `all` (`5,240 / 5,240`) | `0.3784 → 0.4049` | **`+0.0265`** | `0.3111 → 0.3361` | `0.4443 → 0.4727` |
+| Fixed 4-bar / `hand_pattern_only` | `all` (`5,240 / 5,240`) | `0.3747 → 0.3965` | `+0.0218` | `0.3025 → 0.3225` | `0.4481 → 0.4710` |
+| Segmented / `split_4axis` (`11,684` vs `11,769` segs) | `all` (`2,076 / 2,084`) | `0.2797 → 0.3007` | **`+0.0210`** | `0.2144 → 0.2366` | `0.3348 → 0.3565` |
+| Paired midpoint-anchored (`fixed` / `segmented`) | `2,037` / `2,042` | `0.3586→0.3767` / `0.2799→0.3003` | `+0.0181` / `+0.0204` | `+1.69` / `+2.20%p` | — |
+
+  - *Cross-song ranking divergence diagnostics (fixed 4-bar `val` DP12, `5,258` queries, `exclude_same_song=True`, `|Δlog BPM| <= 0.10`):*
+    - `split_4axis`: candidate score Pearson `r = 0.9833`, Top-1 exact agreement `41.7%` (overlap `44.8%` → **`55.2%` Top-1 changed**), Top-5 passage Jaccard `0.4121` (song Jaccard `0.4972`).
+    - `dp_coord_only`: `r = 0.9247`, Top-1 exact `26.2%` (overlap `29.0%` → **`71.0%` changed**), mean Top-1 cosine `0.6460 → 0.6284` (less cone compression).
+    - `hand_pattern_only`: `r = 0.9576`, Top-1 exact `31.7%` (overlap `34.4%`), hold-query Top-1 hold match `35.6% → 41.2%` without the explicit hold axis.
+  - *Qualitative & blind-judging status (strictly separated from quantitative metrics):*
+    - Built an interactive physical-`ms` HTML divergence gallery (`runs/diff_10k_vs_30k_val_dp12.html`, gitignored: top-20 `split_4axis` disagreements, top-15 `dp_coord` disagreements, top-8/+8 pairwise score shifts). Single evaluator inspected the examples and judged 30k chart understanding clearly stronger *(unblinded single-player impression; not a blind A/B proof)*.
+    - Prepared a 40-item unique-song Gate 3 blind 2H A/B packet (`runs/tier3_dp12_val_30k_vs_10k_fixed/packet_blind.json`, balanced across `hold/no_hold × high/low_async`; awaiting blind scoring if formal confirmation is desired).
+  - *Difficulty estimation — Unbiased `--cv-protocol inner` song-grouped 5-fold CV (`train` DP12 `n = 494`, schema-v2 caches, `A2`, 3 seeds `42/43/44`, `val` untouched during CV):*
+
+| Backbone (`A2`, schema-v2, `inner` CV) | `EC` MAE ($\rho$) | `HC` MAE ($\rho$) | `EXH` MAE ($\rho$) | `Zasa` MAE ($\rho$) | `HC−EC` / `EXH−HC` MAE | Ereter Avg MAE (`3-seed OOF ens`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `10k` (`Run 9 s42`, mean epoch `31.5`) | `1.1560 ± .0278` (`0.8492`) | `0.8205 ± .0052` (`0.8621`) | `0.6398 ± .0209` (`0.8316`) | `0.0930 ± .0011` (`0.8396`) | `0.7295` / `0.3919` | `0.8721 ± .0138` (`0.8081`) |
+| **`30k` (`Run 10 s42`, mean epoch `34.7`)** | **`1.1458 ± .0348`** (`0.8500`) | **`0.8163 ± .0152`** (**`0.8692`**) | **`0.6218 ± .0126`** (**`0.8454`**) | **`0.0909 ± .0020`** (**`0.8461`**) | `0.7642` / **`0.3903`** | **`0.8613 ± .0200`** (**`0.8019`**) |
+| *3-seed OOF ens (`10k → 30k`)* | `1.0775 → 1.0658` (`0.869→0.871`) | `0.7577 → 0.7589` (`0.881→0.889`) | `0.5892 → 0.5811` (`0.852→0.864`) | `0.0864 → 0.0862` (`0.862→0.867`) | `0.6796→0.7129` / `0.3717→0.3758` | `0.8081 →` **`0.8019`** |
+
+  - *Difficulty estimation — Untouched `val` DP12 Lock-In (`n = 128`, saved 5-fold × 3-seed 15-model ensemble, `0.0%` order violations, `runs/dp12_val_lockin_v2_10k_vs_30k_a2_inner.json`):*
+
+| Backbone (`A2`, schema-v2, `inner`) | `EC` MAE ($\rho$) | `HC` MAE ($\rho$) | `EXH` MAE ($\rho$) | `Zasa` MAE ($\rho$) | `HC−EC` / `EXH−HC` MAE | Ereter Avg MAE |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `10k` (3-seed per-seed mean ± std) | `1.0073 ± .0300` (`0.9190`) | `0.7319 ± .0113` (`0.9086`) | `0.5727 ± .0032` (`0.8958`) | `0.0781 ± .0009` (`0.9004`) | `0.5896` / `0.3438` | `0.7706 ± .0089` |
+| **`30k` (3-seed per-seed mean ± std)** | **`0.9475 ± .0170`** (**`0.9338`**) | **`0.6977 ± .0272`** (**`0.9273`**) | **`0.5632 ± .0241`** (**`0.9001`**) | **`0.0756 ± .0008`** (**`0.9130`**) | **`0.5749`** / **`0.2995`** | **`0.7361 ± .0177`** |
+| `10k` (15-model ensemble) | `0.9893` (`0.9222`) | `0.7199` (`0.9091`) | `0.5695` (`0.8980`) | `0.0769` (`0.9014`) | `0.5774` / `0.3422` | `0.7596` |
+| **`30k` (15-model ensemble)** | **`0.9259`** (**`0.9384`**) | **`0.6847`** (**`0.9302`**) | **`0.5585`** (**`0.9009`**) | **`0.0746`** (**`0.9186`**) | **`0.5655`** / **`0.2952`** | **`0.7230`** (**`-0.0365`**) |
+
+- **Key Takeaways & Decision:**
+  - **Consistent transfer across both downstream tasks:** Under matched schema-v2 caches and unbiased `inner` CV, the 30k backbone beat 10k across every schema-v2 search slice (`+0.021–0.027` MRR), improved `train` CV across all 4 gauge MAEs and rank correlations (`EXH ρ +0.0138`, `HC ρ +0.0071`), and improved all 11 reported metrics on untouched `val` DP12 (`Ereter Avg -0.0365`, `EC -0.0634`, `HC -0.0352`, `EXH−HC -0.0470`, `HC ρ +0.0211`, `Zasa ρ +0.0172`).
+  - **Remaining error modes:** Extreme rapid scratch streams (`Peaktime Booster` `val` EXH `9.42` vs. `11.56`) and abrupt soflan remain orthogonal ceilings to Stage 1/2 pretraining budget alone.
+  - **Decision:** Adopt the `30k` Stage 1 + Stage 2 checkpoint family (`runs/azure_run10_dp_fusion_30k/seed{42,43,44}/named-outputs/run_dir/best.pt`) as the preferred experimental backbone for both schema-v2 search indices and DP12 difficulty caching on `exp/dp-difficulty`. Keep `exp/dp-difficulty` experimental until `main` consolidation.
