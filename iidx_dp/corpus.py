@@ -216,6 +216,15 @@ def validate_hold_state(lanes: np.ndarray, *, context: str = "") -> None:
     """Verify valid hold start/active/end state machine on every column."""
     prefix = f"{context}: " if context else ""
     validate_lane_bytes(lanes, context=context)
+    # A tap may share a release row (the old hold ends and a new tap starts),
+    # but never a hold start or hold body row.
+    forbidden_tap = (lanes & TAP) != 0
+    forbidden_tap &= (lanes & (HOLD_ACTIVE | HOLD_START)) != 0
+    if forbidden_tap.any():
+        row, col = np.argwhere(forbidden_tap)[0]
+        raise ValueError(
+            f"{prefix}col {int(col)} row {int(row)}: forbidden tap with hold start/active"
+        )
     n_rows, n_cols = lanes.shape
     for col in range(n_cols):
         column = lanes[:, col]

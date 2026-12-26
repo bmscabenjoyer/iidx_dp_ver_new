@@ -76,6 +76,24 @@ class TestDPMasking(unittest.TestCase):
             self.assertFalse(_dp_equal(base, placement_dp(side, "tap", visible_mutation=True)),
                              f"visible mutation on side {side} must change DPInputs")
 
+    def test_coincident_release_tap_mask_invariance(self):
+        for side in (0, 1):
+            variants = []
+            for release_tap in (False, True):
+                release = HOLD_END | (TAP if release_tap else 0)
+                events = [
+                    (100, side, 1, HOLD_START), (200, side, 1, release),
+                    (300, side, 1, TAP),
+                    (100, 1 - side, 1, HOLD_START), (200, 1 - side, 1, HOLD_END),
+                    (300, 1 - side, 1, TAP),
+                ]
+                c1, c2 = extract_dp_window(make_chart(events), 0.0, 400.0)
+                variants.append(mask_dp(
+                    c1, c2, target_side=side, task="placement",
+                    mask=np.array([False, True, False]),
+                ).inputs)
+            self.assertTrue(_dp_equal(variants[0], variants[1]), side)
+
     def test_timing_zero_leakage_across_opposite_hold_boundaries(self):
         for side in (0, 1):
             examples = []

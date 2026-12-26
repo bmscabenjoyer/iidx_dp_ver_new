@@ -206,6 +206,11 @@ def mask_dp(
     return DPExample(inputs=inputs, target_side=target_side, task=task, target_hand=target_ex)
 
 
+def unmasked_dp_inputs(crop_1p: HandCrop, crop_2p: HandCrop) -> DPInputs:
+    """Return strictly visible `DPInputs` for an unmasked inference crop."""
+    return mask_dp(crop_1p, crop_2p, target_side=-1, task="none").inputs
+
+
 def swap_dp_inputs(dp: DPInputs) -> DPInputs:
     """Swap 1P and 2P streams cleanly for exact mirror-invariance checks."""
     return DPInputs(

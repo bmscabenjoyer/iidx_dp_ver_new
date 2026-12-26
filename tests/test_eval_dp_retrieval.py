@@ -124,6 +124,22 @@ class TestDPRetrieval(unittest.TestCase):
             _, meta_m, _ = _passages(c_m, 0, 16)
             self.assertEqual(meta_m.async_2h.tolist(), [False, True, True])
 
+    def test_release_tap_passage_survives_retrieval_filter(self):
+        row, lanes, times, beats, bpm_beats, bpm_values = _chart("release_tap", "release")
+        lanes = lanes.copy()
+        lanes[4, 12] |= TAP
+        with tempfile.TemporaryDirectory() as d:
+            corpus = Corpus.open(
+                _write_synthetic_corpus(
+                    Path(d), [(row, lanes, times, beats, bpm_beats, bpm_values)]
+                ),
+                allow_test=False,
+            )
+            count, meta, inputs = _passages(corpus, 0, 16)
+        self.assertEqual(count, 1)
+        self.assertTrue(((meta.chart == "release_tap") & (meta.start == 0.0)).any())
+        self.assertEqual(len(meta), len(inputs))
+
     def test_song_exclusion_and_average_tie_rank(self):
         _, meta, _ = _passages(self.corpus, 0, 16)
         axes = {key: np.ones((len(meta), 1)) for key in DEFAULT_DP_WEIGHTS}

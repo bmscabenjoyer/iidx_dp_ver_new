@@ -37,7 +37,7 @@ from iidx_dp.corpus import (
     time_at_beat,
 )
 from iidx_dp.beat_time import event_bounds_ms, resolve_beat_boundary
-from iidx_dp.dp_masking import DPInputs, extract_dp_window, mask_dp
+from iidx_dp.dp_masking import DPInputs, extract_dp_window, unmasked_dp_inputs
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import (
     DP_COORD_LAYERS,
@@ -46,7 +46,7 @@ from iidx_dp.dp_readout import (
     dp_explicit_features,
     extract_dp_sequences,
 )
-from iidx_dp.hand_masking import HandCrop, TapConflictError, TiedTimestampError
+from iidx_dp.hand_masking import HandCrop, TiedTimestampError
 from iidx_dp.hand_readout import _l2_normalize
 
 SegmentationReason = Literal["start", "rest", "bpm", "pattern", "coord", "hold", "sync", "density"]
@@ -180,24 +180,8 @@ def _symmetric(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _safe_unmasked_dp(crop_1p: HandCrop, crop_2p: HandCrop) -> DPInputs:
-    """Build unmasked DPInputs, resolving rare tap-on-hold conflicts if present."""
-    try:
-        return mask_dp(crop_1p, crop_2p, target_side=-1, task="none").inputs
-    except TapConflictError:
-        cleaned: list[HandCrop] = []
-        for crop in (crop_1p, crop_2p):
-            available = ~crop.holds.any(axis=-1)
-            taps = np.where(available, crop.taps, np.float32(0.0)).astype(np.float32)
-            cleaned.append(
-                HandCrop(
-                    crop.times_ms,
-                    taps,
-                    crop.holds,
-                    crop.active_hold_at_start,
-                    crop.duration_ms,
-                )
-            )
-        return mask_dp(cleaned[0], cleaned[1], target_side=-1, task="none").inputs
+    """Compatibility alias for `unmasked_dp_inputs` (still imported by other modules)."""
+    return unmasked_dp_inputs(crop_1p, crop_2p)
 
 
 def _find_long_rest_intervals(

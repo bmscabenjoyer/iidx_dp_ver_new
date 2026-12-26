@@ -21,7 +21,7 @@ from iidx_dp.corpus import (
     ChartEvents,
     time_at_beat,
 )
-from iidx_dp.dp_masking import extract_dp_window, mask_dp
+from iidx_dp.dp_masking import extract_dp_window, mask_dp, unmasked_dp_inputs
 from iidx_dp.dp_model import DPFusionModel
 from iidx_dp.dp_readout import DPReadoutCalibrator, extract_dp_sequences
 from iidx_dp.dp_segmentation import (
@@ -118,6 +118,21 @@ def _dummy_calibrator(c_hand: int = 16, c_dp: int = 24) -> DPReadoutCalibrator:
 
 
 class TestDPSegmentation(unittest.TestCase):
+    def test_unmasked_encoding_preserves_release_tap(self) -> None:
+        ev = _chart_from_events([
+            (0.0, {1: int(TAP)}),
+            (1.0, {3: int(HOLD_START)}),
+            (2.0, {3: int(HOLD_ACTIVE)}),
+            (4.0, {3: int(HOLD_END | TAP)}),
+        ])
+        c1, c2 = extract_dp_window(ev, 0.0, time_at_beat(ev, 5.0))
+        dp = unmasked_dp_inputs(c1, c2)
+        release_rows = np.flatnonzero(dp.hand_1p.holds[:, 3, 4] > 0)
+        self.assertEqual(len(release_rows), 1)
+        row = int(release_rows[0])
+        self.assertEqual(dp.hand_1p.holds[row, 3, 4], 1.0)
+        self.assertEqual(dp.hand_1p.taps[row, 3], 1.0)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())

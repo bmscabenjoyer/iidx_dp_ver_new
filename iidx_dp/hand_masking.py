@@ -181,7 +181,12 @@ def mask_hand(crop: HandCrop, task: Task, hidden: np.ndarray) -> HandExample:
         raise ValueError("expected one boolean per event")
     tap_hidden = hidden.copy() if task == "placement" else np.zeros_like(hidden)
     time_hidden = hidden.copy() if task == "timing" else np.zeros_like(hidden)
-    available = ~crop.holds.any(axis=-1)
+    incoming = crop.holds[..., :2].any(axis=-1)
+    starting = crop.holds[..., 2:4].any(axis=-1)
+    ending = crop.holds[..., 4] > 0
+
+    occupied = starting | (incoming & ~ending)
+    available = ~occupied
     if np.any((crop.taps > 0) & ~available):
         raise TapConflictError("tap conflicts with occupied hold lane")
 

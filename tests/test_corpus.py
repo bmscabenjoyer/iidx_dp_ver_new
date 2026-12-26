@@ -336,6 +336,32 @@ class TestCorpusLoader(unittest.TestCase):
         good[3, 0] = _kind_byte(HOLD_END, 3)
         validate_hold_state(good)
 
+        # Coincident release + tap is valid.
+        release_tap = np.zeros((2, RAW_DP_LANES), dtype=np.uint8)
+        release_tap[0, 1] = HOLD_START
+        release_tap[1, 1] = HOLD_END | TAP
+        validate_hold_state(release_tap)
+
+        # Tap on hold start/body (including release | start | tap) is rejected.
+        for name, rows in (
+            ("start_tap", [(HOLD_START | TAP,), (HOLD_END,)]),
+            ("body_tap", [(HOLD_START,), (HOLD_ACTIVE | TAP,), (HOLD_END,)]),
+            (
+                "chain_tap",
+                [
+                    (HOLD_START,),
+                    (HOLD_ACTIVE,),
+                    (HOLD_END | HOLD_START | TAP,),
+                    (HOLD_END,),
+                ],
+            ),
+        ):
+            bad = np.zeros((len(rows), RAW_DP_LANES), dtype=np.uint8)
+            for row, (value,) in enumerate(rows):
+                bad[row, 1] = value
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_hold_state(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

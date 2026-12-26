@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from iidx_dp.corpus import HOLD_ACTIVE, HOLD_END, HOLD_KIND_SHIFT, HOLD_START, TAP, ChartEvents
-from iidx_dp.hand_masking import extract_hand, mask_hand, sample_mask
+from iidx_dp.hand_masking import TapConflictError, extract_hand, mask_hand, sample_mask
 
 
 def chart(times, lanes=None):
@@ -153,14 +153,44 @@ class TestHandMasking(unittest.TestCase):
             if task == "timing":
                 self.assertFalse(hidden[[0, -1]].any())
 
-    def test_no_available_lane_and_conflicting_release(self):
-        lanes = np.zeros((2, 16), dtype=np.uint8)
+    def test_no_available_lane(self):
+        lanes = np.zeros((1, 16), dtype=np.uint8)
         lanes[0, :8] = HOLD_START
-        lanes[1, :8] = HOLD_END
-        hidden = np.ones(2, dtype=bool)
-        crop = extract_hand(chart([0, 100], lanes), 0, 0, 200)
+        hidden = np.ones(1, dtype=bool)
+        crop = extract_hand(chart([0], lanes), 0, 0, 200)
         self.assertFalse(mask_hand(crop, "placement", hidden).score_lanes.any())
-        lanes[1, 1] |= TAP
-        crop = extract_hand(chart([0, 100], lanes), 0, 0, 200)
-        with self.assertRaisesRegex(ValueError, "conflicts"):
-            mask_hand(crop, "placement", hidden)
+
+    def test_release_tap_is_available_without_target_leakage(self):
+        def example(release_tap):
+            lanes = np.zeros((2, 16), dtype=np.uint8)
+            lanes[0, 1] = HOLD_START
+            lanes[1, 1] = HOLD_END | (TAP if release_tap else 0)
+            crop = extract_hand(chart([0, 100], lanes), 0, 0, 200)
+            return mask_hand(crop, "placement", np.ones(2, dtype=bool))
+
+        without_tap = example(False)
+        with_tap = example(True)
+        self.assert_same_inputs(without_tap, with_tap)
+        np.testing.assert_array_equal(without_tap.score_lanes, with_tap.score_lanes)
+        self.assertTrue(with_tap.score_lanes[1, 1])
+
+    def test_start_tap_and_body_tap_remain_conflicts(self):
+        cases = {
+            "start": [
+                (0, HOLD_START | TAP),
+                (1, HOLD_END),
+            ],
+            "body": [
+                (0, HOLD_START),
+                (1, HOLD_ACTIVE | TAP),
+                (2, HOLD_END),
+            ],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name=name):
+                lanes = np.zeros((len(rows), 16), dtype=np.uint8)
+                for row, value in rows:
+                    lanes[row, 1] = value
+                crop = extract_hand(chart([0, 100, 200][:len(rows)], lanes), 0, 0, 300)
+                with self.assertRaises(TapConflictError):
+                    mask_hand(crop, "placement", np.ones(len(rows), dtype=bool))
