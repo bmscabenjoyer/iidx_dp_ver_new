@@ -209,17 +209,17 @@ def _beat_at_time(ev: ChartEvents, t_ms: float) -> float:
 
 def _integrate_window_holds(
     sub_ev: ChartEvents, start_ms: float, end_ms: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Integrate active hold durations over `[start_ms, end_ms)` per raw lane (16,).
 
-    Returns `(cn_s, hcn_s, scr_hold_s, active_any_frac_per_kind)`:
+    Returns `(cn_s, hcn_s, scr_s, any_key_kind_s, any_hold_at_row)`:
     - `cn_s` `(16,)`: active CN (`HOLD_KIND == 0`) seconds per lane
     - `hcn_s` `(16,)`: active HCN (`HOLD_KIND == 1`) seconds per lane
     - `scr_s` `(16,)`: active BSS/MSS (`HOLD_KIND in {2, 3}`) seconds per lane
-    - `any_hold_at_row` `(N, 16)` bool: whether each lane is held at each event row
-      (including starts, active body, and releases).
+    - `any_key_kind_s` `(2, 2)`: union-of-keys seconds per `(side, kind in {CN, HCN})`
+      where at least one key on that hand is actively held
+    - `any_hold_at_row` `(N, 16)` bool: whether each lane is held at each event row.
     """
-    dur_ms = max(end_ms - start_ms, 1e-6)
     n_rows = len(sub_ev)
     # Track exact active hold kind per lane: -1 = none, 0=CN, 1=HCN, 2=BSS, 3=MSS.
     open_kind = np.full(RAW_DP_LANES, -1, dtype=np.int8)
@@ -229,17 +229,28 @@ def _integrate_window_holds(
             open_kind[col] = (val & int(HOLD_KIND_MASK)) >> HOLD_KIND_SHIFT
 
     kind_ms = np.zeros((4, RAW_DP_LANES), dtype=np.float64)
+    any_key_ms = np.zeros((2, 2), dtype=np.float64)  # (side, kind 0=CN / 1=HCN)
     any_hold_at_row = np.zeros((n_rows, RAW_DP_LANES), dtype=bool)
+    key_cols_by_side = (HAND_COLUMNS[0][1:], HAND_COLUMNS[1][1:])
     prev_t = start_ms
+
+    def _accum_dt(dt: float) -> None:
+        if dt <= 0.0:
+            return
+        for col in range(RAW_DP_LANES):
+            k = int(open_kind[col])
+            if k >= 0:
+                kind_ms[k, col] += dt
+        for side in (0, 1):
+            sk = open_kind[key_cols_by_side[side]]
+            if (sk == 0).any():
+                any_key_ms[side, 0] += dt
+            if (sk == 1).any():
+                any_key_ms[side, 1] += dt
 
     for r in range(n_rows):
         t_r = min(max(float(sub_ev.times_ms[r]), prev_t), end_ms)
-        dt = t_r - prev_t
-        if dt > 0.0:
-            for col in range(RAW_DP_LANES):
-                k = int(open_kind[col])
-                if k >= 0:
-                    kind_ms[k, col] += dt
+        _accum_dt(t_r - prev_t)
         row = sub_ev.lanes[r]
         for col in range(RAW_DP_LANES):
             val = int(row[col])
@@ -254,17 +265,12 @@ def _integrate_window_holds(
                 open_kind[col] = (val & int(HOLD_KIND_MASK)) >> HOLD_KIND_SHIFT
         prev_t = t_r
 
-    tail_dt = max(0.0, end_ms - prev_t)
-    if tail_dt > 0.0:
-        for col in range(RAW_DP_LANES):
-            k = int(open_kind[col])
-            if k >= 0:
-                kind_ms[k, col] += tail_dt
+    _accum_dt(max(0.0, end_ms - prev_t))
 
     cn_s = kind_ms[0] / 1000.0
     hcn_s = kind_ms[1] / 1000.0
     scr_s = (kind_ms[2] + kind_ms[3]) / 1000.0
-    return cn_s, hcn_s, scr_s, any_hold_at_row
+    return cn_s, hcn_s, scr_s, any_key_ms / 1000.0, any_hold_at_row
 
 
 def _count_judged_events(lanes: np.ndarray) -> tuple[float, float, float]:
@@ -369,7 +375,7 @@ def build_subunits(
                 hi = int(np.searchsorted(ev.times_ms, t1, side="left"))
                 sub_ev = slice_events(ev, lo, hi)
                 _, _, total_j = _count_judged_events(sub_ev.lanes)
-                cn_s, hcn_s, scr_s, _ = _integrate_window_holds(sub_ev, t0, t1)
+                cn_s, hcn_s, scr_s, _, _ = _integrate_window_holds(sub_ev, t0, t1)
                 hcn_total = float(hcn_s.sum())
                 cn_total = float(cn_s.sum())
                 scr_total = float(scr_s.sum())
@@ -410,6 +416,7 @@ def _per_hand_pattern_and_hold_features(
     cn_s_raw: np.ndarray,
     hcn_s_raw: np.ndarray,
     scr_s_raw: np.ndarray,
+    any_key_kind_s: np.ndarray,
     any_hold_raw: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Return `(pattern_6, hold_6, active_times_ms, judged_count)` for one canonical hand."""
@@ -474,8 +481,10 @@ def _per_hand_pattern_and_hold_features(
     )
 
     # Hold mechanics: CN (kind=0) strictly separate from HCN (kind=1).
-    cn_time_frac = float(np.clip(cn_s[1:].max() / dur_s, 0.0, 1.0)) if dur_s > 0 else 0.0
-    hcn_time_frac = float(np.clip(hcn_s[1:].max() / dur_s, 0.0, 1.0)) if dur_s > 0 else 0.0
+    # Time fraction uses the union of active key-hold intervals on this hand,
+    # distinct from summed lane-seconds (`hcn_mean_lanes`).
+    cn_time_frac = float(np.clip(any_key_kind_s[side, 0] / dur_s, 0.0, 1.0)) if dur_s > 0 else 0.0
+    hcn_time_frac = float(np.clip(any_key_kind_s[side, 1] / dur_s, 0.0, 1.0)) if dur_s > 0 else 0.0
     hcn_mean_lanes = float(hcn_s[1:].sum() / dur_s) if dur_s > 0 else 0.0
     scr_hold_time_frac = float(np.clip(scr_s[0] / dur_s, 0.0, 1.0)) if dur_s > 0 else 0.0
     scr_junctions = int((hs[:, 0] & he[:, 0]).sum())
@@ -513,13 +522,13 @@ def compute_subunit_explicit_features(ev: ChartEvents, su: SubUnit) -> np.ndarra
     lo = int(np.searchsorted(ev.times_ms, su.start_ms, side="left"))
     hi = int(np.searchsorted(ev.times_ms, su.end_ms, side="left"))
     sub_ev = slice_events(ev, lo, hi)
-    cn_s, hcn_s, scr_s, any_hold = _integrate_window_holds(sub_ev, su.start_ms, su.end_ms)
+    cn_s, hcn_s, scr_s, any_key_kind_s, any_hold = _integrate_window_holds(sub_ev, su.start_ms, su.end_ms)
 
     pat_1p, hold_1p, t_1p, j1 = _per_hand_pattern_and_hold_features(
-        sub_ev, 0, dur_s, cn_s, hcn_s, scr_s, any_hold
+        sub_ev, 0, dur_s, cn_s, hcn_s, scr_s, any_key_kind_s, any_hold
     )
     pat_2p, hold_2p, t_2p, j2 = _per_hand_pattern_and_hold_features(
-        sub_ev, 1, dur_s, cn_s, hcn_s, scr_s, any_hold
+        sub_ev, 1, dur_s, cn_s, hcn_s, scr_s, any_key_kind_s, any_hold
     )
     j_tot = j1 + j2
 
@@ -675,15 +684,23 @@ def extract_chart_difficulty_features(
                 dp_in = _safe_unmasked_dp(c1, c2)
             except TiedTimestampError:
                 continue
+            # Use exact original float64 event timestamps (never float32 HandCrop.times_ms)
+            # so learned feature pooling aligns 1:1 with explicit features and metadata.
+            seg_lo = int(np.searchsorted(ev.times_ms, seg.start_ms, side="left"))
+            seg_hi = int(np.searchsorted(ev.times_ms, seg.end_ms, side="left"))
+            act_1p = (
+                (ev.lanes[seg_lo:seg_hi, HAND_COLUMNS[0]] & (TAP | HOLD_START | HOLD_END)) != 0
+            ).any(axis=1)
+            act_2p = (
+                (ev.lanes[seg_lo:seg_hi, HAND_COLUMNS[1]] & (TAP | HOLD_START | HOLD_END)) != 0
+            ).any(axis=1)
+            t1_exact = ev.times_ms[seg_lo:seg_hi][act_1p]
+            t2_exact = ev.times_ms[seg_lo:seg_hi][act_2p]
+            if len(t1_exact) != len(c1.taps) or len(t2_exact) != len(c2.taps):
+                raise RuntimeError("Direct segment exact-timestamp alignment mismatch")
             direct_segs.append(seg)
             direct_rows.append(dp_in)
-            # Recover absolute physical times matching c1/c2 events.
-            direct_times.append(
-                (
-                    seg.start_ms + c1.times_ms.astype(np.float64),
-                    seg.start_ms + c2.times_ms.astype(np.float64),
-                )
-            )
+            direct_times.append((t1_exact, t2_exact))
         else:
             long_segs.append(seg)
 
@@ -700,10 +717,10 @@ def extract_chart_difficulty_features(
             su = subunits[su_idx]
             if su.is_rest:
                 continue
-            a1 = int(np.searchsorted(t1, su.start_ms - 1e-6, side="left"))
-            b1 = int(np.searchsorted(t1, su.end_ms - 1e-6, side="left"))
-            a2 = int(np.searchsorted(t2, su.start_ms - 1e-6, side="left"))
-            b2 = int(np.searchsorted(t2, su.end_ms - 1e-6, side="left"))
+            a1 = int(np.searchsorted(t1, su.start_ms, side="left"))
+            b1 = int(np.searchsorted(t1, su.end_ms, side="left"))
+            a2 = int(np.searchsorted(t2, su.start_ms, side="left"))
+            b2 = int(np.searchsorted(t2, su.end_ms, side="left"))
             if b1 > a1:
                 has_1p[su_idx] = True
                 h_1p[su_idx] = sh1[a1:b1].mean(axis=0)

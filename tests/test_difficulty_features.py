@@ -167,6 +167,32 @@ class TestDifficultyFeatures(unittest.TestCase):
         last_cn = [su for su in sus_cn if abs(su.start_beat - 12.0) < 1e-3][0]
         self.assertEqual(last_cn.n_judged, 3.0)
 
+        # Disjoint half-bar holds on two keys should report union time_frac == 1.0 (not 0.5).
+        kb_hcn = 1 << HOLD_KIND_SHIFT
+        ev_union = _make_chart(
+            [
+                (0.0, {1: int(HOLD_START) | kb_hcn}),
+                (2.0, {1: int(HOLD_END) | kb_hcn, 2: int(HOLD_START) | kb_hcn}),
+                (4.0, {2: int(HOLD_END) | kb_hcn}),
+            ],
+            bpm=150.0,
+        )
+        segs_u, units_u, _ = segment_chart(ev_union, model, cal, cfg)
+        su_u = build_subunits(ev_union, segs_u, units_u)[0]
+        f_u = compute_subunit_explicit_features(ev_union, su_u)
+        self.assertAlmostEqual(float(f_u[idx_hcn]), 1.0, places=4)
+        self.assertAlmostEqual(float(f_u[idx_hcn_lanes]), 1.0, places=4)
+
+    def test_fractional_bpm_exact_timestamp_alignment(self) -> None:
+        # Fractional BPM (137.0 -> 1 bar = 1751.8248... ms) where float32 round-trip can drift.
+        rows = [(float(k), {1: int(TAP), 14: int(TAP)}) for k in range(16)]
+        ev = _make_chart(rows, bpm=137.0)
+        model, cal = _tiny_model_and_calibrator()
+        ch = extract_chart_difficulty_features(ev, model, cal, seg_cfg=SegmentationConfig(coord_layer="final"))
+        # Every active bar has 1P and 2P events at beat 4k (exact bar boundary); none may shift out.
+        self.assertTrue(bool(ch.has_ev_1p.all()))
+        self.assertTrue(bool(ch.has_ev_2p.all()))
+
     def test_home_conflict_and_muri_scratch_rules(self) -> None:
         idx_conf = EXPLICIT_DIFF_NAMES.index("home_conflict_rate_1p")
         idx_muri = EXPLICIT_DIFF_NAMES.index("muri_scratch_rate_1p")
