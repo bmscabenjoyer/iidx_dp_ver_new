@@ -10,9 +10,15 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import torch
 
-from iidx_dp.build_tier3_packet import build_packet_from_indices
-from iidx_dp.corpus import RAW_DP_LANES, TAP, ChartEvents, time_at_beat
+from iidx_dp.build_tier3_packet import (
+    build_packet_from_indices,
+    select_gate3_disagreements,
+)
+from iidx_dp.corpus import RAW_DP_LANES, TAP, ChartEvents, Corpus, time_at_beat
+from iidx_dp.eval_search import build_grid_passage_scorer
+from iidx_dp.model import DPChartEncoder, ModelConfig, model_config_to_dict
 from iidx_dp.search_index import INDEX_SCHEMA_VERSION, SearchIndex
 from iidx_dp.tier3_ab import (
     ANSWER_KEY_FILENAME,
@@ -30,6 +36,7 @@ from iidx_dp.tier3_ab import (
     write_tier3_packet,
 )
 from iidx_dp.time_grid import PassageSpec
+from tests.test_corpus import _make_row, _write_synthetic_corpus
 
 
 def _make_ev(chart_id: str, lane: int = 1, bpm: float = 150.0) -> ChartEvents:
@@ -51,6 +58,154 @@ class _MiniCorpus:
 
     def events(self, idx: int) -> ChartEvents:
         return self._events[idx]
+
+
+def _write_tiny_grid_checkpoint(path: Path, corpus_fingerprint: str) -> Path:
+    torch.manual_seed(13)
+    cfg = ModelConfig(
+        d_hand=16,
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        ffn_mult=2,
+        dropout=0.0,
+    )
+    model = DPChartEncoder(cfg)
+    torch.save(
+        {
+            "corpus_fingerprint": corpus_fingerprint,
+            "model_config": model_config_to_dict(cfg),
+            "model_state": model.state_dict(),
+        },
+        path,
+    )
+    return path
+
+
+def _grid_chart_tuple(
+    chart_id: str,
+    song_group_id: str,
+    split: str,
+    *,
+    bpm: float,
+    n_beats: int,
+    phase: int,
+):
+    rows: list[tuple[float, dict[int, int]]] = []
+    n = int(round(n_beats / 0.5)) + 1
+    for idx in range(n):
+        beat = idx * 0.5
+        cols: dict[int, int] = {}
+        if (idx + phase) % 2 == 0:
+            cols[1 + ((idx + phase) % 7)] = int(TAP)
+        else:
+            cols[8 + ((idx + phase) % 7)] = int(TAP)
+        rows.append((beat, cols))
+    lanes = np.zeros((len(rows), RAW_DP_LANES), dtype=np.uint8)
+    beats = np.zeros(len(rows), dtype=np.float64)
+    times = np.zeros(len(rows), dtype=np.float64)
+    for i, (beat, cols) in enumerate(rows):
+        beats[i] = beat
+        times[i] = beat * 60_000.0 / bpm
+        for col, val in cols.items():
+            lanes[i, col] = np.uint8(val)
+    row = _make_row(chart_id, song_group_id, split, f"Song {chart_id}", len(rows))
+    row.update(
+        total_ms=float(times[-1]),
+        duration_ms=float(times[-1]),
+        bpm_min=float(bpm),
+        bpm_max=float(bpm),
+    )
+    return (
+        row,
+        lanes,
+        times,
+        beats,
+        np.array([0.0], dtype=np.float64),
+        np.array([bpm], dtype=np.float64),
+    )
+
+
+def _index_record(
+    i: int,
+    *,
+    chart_id: str,
+    song_group_id: str,
+    chart_idx: int,
+    bpm: float = 150.0,
+    start_ms: float = 0.0,
+    end_ms: float = 3200.0,
+    n_events: int = 32,
+    split: str = "val",
+    has_hold: bool = False,
+) -> dict:
+    return {
+        "id": int(i),
+        "passage_mode": "fixed",
+        "split": split,
+        "chart_idx": int(chart_idx),
+        "chart_id": chart_id,
+        "song_group_id": song_group_id,
+        "title": f"Song {chart_id}",
+        "diftype": "DPA",
+        "level": 12,
+        "start_beat": 0.0,
+        "end_beat": 8.0,
+        "start_bar": 0.0,
+        "end_bar": 2.0,
+        "n_bars": 2.0,
+        "start_ms": float(start_ms),
+        "end_ms": float(end_ms),
+        "duration_ms": float(end_ms - start_ms),
+        "start_event_idx": 0,
+        "end_event_idx": int(n_events),
+        "bpm": float(bpm),
+        "eff_bpm": float(bpm),
+        "log_bpm": float(math.log(bpm)),
+        "n1": int(n_events // 2),
+        "n2": int(n_events - n_events // 2),
+        "async_fraction": 0.25,
+        "n_events": int(n_events),
+        "events_per_sec": 7.5,
+        "has_hold": bool(has_hold),
+        "sync": 0.5,
+        "alt": 0.2,
+        "balance": 0.9,
+        "scratch": 0.1,
+        "split_reason": "fixed",
+        "boundary_score": 0.0,
+    }
+
+
+def _write_index(
+    root: Path,
+    *,
+    records: list[dict],
+    hand_pattern: np.ndarray,
+    corpus_fingerprint: str,
+) -> Path:
+    n = len(records)
+    root.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        root / "index.npz",
+        hand_pattern=np.asarray(hand_pattern, dtype=np.float32),
+        dp_coord=np.zeros((n, 3), dtype=np.float32),
+        dp_hold=np.zeros((n, 16), dtype=np.float32),
+        dp_sync=np.zeros((n, 8), dtype=np.float32),
+        dp_explicit=np.zeros((n, 24), dtype=np.float32),
+    )
+    (root / "meta.json").write_text(
+        json.dumps(
+            {
+                "index_schema_version": INDEX_SCHEMA_VERSION,
+                "test_sealed": True,
+                "corpus_fingerprint": corpus_fingerprint,
+                "records": records,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return root
 
 
 def _build_packet(
@@ -360,7 +515,7 @@ class TestTier3AB(unittest.TestCase):
             idx_b_root = write_index(root / "idx_b", hand_b)
             corpus = _MiniCorpus([_make_ev(f"chart_{i}", 1 + (i % 7)) for i in range(6)])
             idx_a = SearchIndex("event_fixed_split", "A", idx_a_root, "synthetic_tier3_fp")
-            idx_b = SearchIndex("grid_fixed", "B", idx_b_root, "synthetic_tier3_fp")
+            idx_b = SearchIndex("event_fixed_other", "B", idx_b_root, "synthetic_tier3_fp")
 
             report = build_packet_from_indices(
                 corpus,
@@ -368,7 +523,7 @@ class TestTier3AB(unittest.TestCase):
                 idx_b,
                 out_dir=root / "packet",
                 system_a_name="event_fixed_split",
-                system_b_name="grid_fixed",
+                system_b_name="event_fixed_other",
                 n_items=3,
                 seed=42,
                 min_events=16,
@@ -385,6 +540,257 @@ class TestTier3AB(unittest.TestCase):
             self.assertNotIn("event_fixed_split", json.dumps(blind_doc))
             self.assertNotIn("chart_", json.dumps(blind_doc))
             self.assertEqual(packet_fingerprint(blind_doc), blind_doc["packet_fingerprint"])
+
+    def test_event_fixed_vs_grid_fixed_uses_real_checkpoint_scorer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            charts = [
+                _grid_chart_tuple("tr0", "gt", "train", bpm=150.0, n_beats=16, phase=0)
+            ]
+            for i, phase in enumerate((0, 2, 4, 6, 8)):
+                charts.append(
+                    _grid_chart_tuple(
+                        f"va{i}",
+                        f"sg{i}",
+                        "val",
+                        bpm=150.0,
+                        n_beats=16,
+                        phase=phase,
+                    )
+                )
+            corpus_dir = _write_synthetic_corpus(root / "corpus", charts)
+            corpus = Corpus.open(corpus_dir, allow_test=False)
+            grid_ckpt = _write_tiny_grid_checkpoint(
+                root / "tiny_grid.pt", corpus.fingerprint
+            )
+
+            records = [
+                _index_record(
+                    i,
+                    chart_id=f"va{i}",
+                    song_group_id=f"sg{i}",
+                    chart_idx=i + 1,
+                    end_ms=6400.0,
+                    n_events=33,
+                )
+                for i in range(5)
+            ]
+            dummy_hand = np.eye(5, 4, dtype=np.float32)
+            idx_root = _write_index(
+                root / "event_fixed_split",
+                records=records,
+                hand_pattern=dummy_hand,
+                corpus_fingerprint=corpus.fingerprint,
+            )
+            idx = SearchIndex(
+                "event_fixed_split", "Fixed", idx_root, corpus.fingerprint
+            )
+            scorer = build_grid_passage_scorer(
+                idx, corpus=corpus, grid_checkpoint=grid_ckpt, device="cpu"
+            )
+            grid_scores, _ = scorer.score_query(0, axis_mode="split")
+            grid_top1 = int(np.argmax(grid_scores[1:5]) + 1)
+            event_target = 2 if grid_top1 != 2 else 3
+
+            hand = np.zeros((5, 4), dtype=np.float32)
+            hand[0] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            hand[event_target] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            for i in range(1, 5):
+                if i != event_target:
+                    hand[i] = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+            _write_index(
+                idx_root,
+                records=records,
+                hand_pattern=hand,
+                corpus_fingerprint=corpus.fingerprint,
+            )
+            event_idx = SearchIndex(
+                "event_fixed_split", "Fixed", idx_root, corpus.fingerprint
+            )
+
+            with self.assertRaisesRegex(
+                ValueError, r"grid_fixed comparison requires --grid-checkpoint"
+            ):
+                build_packet_from_indices(
+                    corpus,
+                    event_idx,
+                    event_idx,
+                    out_dir=root / "missing_grid",
+                    system_a_name="event_fixed_split",
+                    system_b_name="grid_fixed",
+                    n_items=1,
+                    min_events=1,
+                )
+
+            report = build_packet_from_indices(
+                corpus,
+                event_idx,
+                event_idx,
+                out_dir=root / "packet",
+                system_a_name="event_fixed_split",
+                system_b_name="grid_fixed",
+                grid_checkpoint=grid_ckpt,
+                device="cpu",
+                n_items=1,
+                seed=7,
+                min_events=1,
+            )
+            self.assertEqual(report["n_items"], 1)
+            blind_doc = json.loads(
+                (root / "packet" / BLIND_PACKET_FILENAME).read_text(encoding="utf-8")
+            )
+            key_doc = json.loads(
+                (root / "packet" / ANSWER_KEY_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(blind_doc["schema_version"], PACKET_SCHEMA_VERSION)
+            self.assertEqual(packet_fingerprint(blind_doc), blind_doc["packet_fingerprint"])
+            self.assertEqual(assignment_commitment(key_doc), key_doc["assignment_commitment"])
+            self.assertEqual(len(blind_doc["items"]), 1)
+            self.assertEqual(len(key_doc["items"]), 1)
+            self.assertEqual(
+                {key_doc["system_a"], key_doc["system_b"]},
+                {"event_fixed_split", "grid_fixed"},
+            )
+            self.assertEqual(
+                key_doc["metadata"]["grid_checkpoint"], str(grid_ckpt)
+            )
+            self.assertNotIn("grid_fixed", json.dumps(blind_doc))
+
+    def test_unmatched_cross_index_scores_are_null_not_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus = _MiniCorpus(
+                [_make_ev("chart_q", 1), _make_ev("chart_a", 3), _make_ev("chart_b", 5)]
+            )
+            fp = corpus.fingerprint
+            query_rec = _index_record(
+                0, chart_id="chart_q", song_group_id="sg_q", chart_idx=0
+            )
+            cand_a_rec = _index_record(
+                1, chart_id="chart_a", song_group_id="sg_a", chart_idx=1
+            )
+            cand_b_rec = _index_record(
+                0, chart_id="chart_q", song_group_id="sg_q", chart_idx=0
+            )
+            cand_b_only_rec = _index_record(
+                1, chart_id="chart_b", song_group_id="sg_b", chart_idx=2
+            )
+            same_vecs = np.array(
+                [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32
+            )
+            idx_a = SearchIndex(
+                "event_fixed_split",
+                "A",
+                _write_index(
+                    root / "idx_a",
+                    records=[query_rec, cand_a_rec],
+                    hand_pattern=same_vecs,
+                    corpus_fingerprint=fp,
+                ),
+                fp,
+            )
+            idx_b = SearchIndex(
+                "event_fixed_other",
+                "B",
+                _write_index(
+                    root / "idx_b",
+                    records=[cand_b_rec, cand_b_only_rec],
+                    hand_pattern=same_vecs,
+                    corpus_fingerprint=fp,
+                ),
+                fp,
+            )
+            report = build_packet_from_indices(
+                corpus,
+                idx_a,
+                idx_b,
+                out_dir=root / "packet",
+                system_a_name="event_fixed_split",
+                system_b_name="event_fixed_other",
+                n_items=1,
+                min_events=16,
+            )
+            self.assertEqual(report["n_items"], 1)
+            key_doc = json.loads(
+                (root / "packet" / ANSWER_KEY_FILENAME).read_text(encoding="utf-8")
+            )
+            scores = key_doc["items"][0]["scores"]
+            self.assertIsNone(scores["sim_a_on_b"])
+            self.assertIsNone(scores["sim_b_on_a"])
+            self.assertIsNotNone(scores["sim_a_on_a"])
+            self.assertIsNotNone(scores["sim_b_on_b"])
+
+    def test_zero_tempo_tolerance_filters_and_negative_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fp = "synthetic_tier3_fp"
+            recs_a = [
+                _index_record(0, chart_id="chart_q", song_group_id="sg_q", chart_idx=0, bpm=150.0),
+                _index_record(1, chart_id="chart_ae", song_group_id="sg_ae", chart_idx=1, bpm=150.0),
+                _index_record(2, chart_id="chart_ba", song_group_id="sg_ba", chart_idx=2, bpm=160.0),
+            ]
+            recs_b = [
+                _index_record(0, chart_id="chart_q", song_group_id="sg_q", chart_idx=0, bpm=150.0),
+                _index_record(1, chart_id="chart_be", song_group_id="sg_be", chart_idx=1, bpm=150.0),
+                _index_record(2, chart_id="chart_bb", song_group_id="sg_bb", chart_idx=2, bpm=160.0),
+            ]
+            hand = np.array(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.5, math.sqrt(0.75), 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                ],
+                dtype=np.float32,
+            )
+            idx_a = SearchIndex(
+                "event_fixed_split",
+                "A",
+                _write_index(
+                    root / "idx_a",
+                    records=recs_a,
+                    hand_pattern=hand,
+                    corpus_fingerprint=fp,
+                ),
+                fp,
+            )
+            idx_b = SearchIndex(
+                "event_fixed_other",
+                "B",
+                _write_index(
+                    root / "idx_b",
+                    records=recs_b,
+                    hand_pattern=hand,
+                    corpus_fingerprint=fp,
+                ),
+                fp,
+            )
+
+            selected, stats = select_gate3_disagreements(
+                idx_a,
+                idx_b,
+                n_items=1,
+                seed=42,
+                bpm_log_tol=0.0,
+                min_events=16,
+            )
+            self.assertEqual(stats["n_disagreed"], 1)
+            self.assertEqual(len(selected), 1)
+            self.assertEqual(selected[0].cand_a["chart_id"], "chart_ae")
+            self.assertEqual(selected[0].cand_b["chart_id"], "chart_be")
+            self.assertAlmostEqual(selected[0].cand_a["log_bpm"], math.log(150.0))
+            self.assertAlmostEqual(selected[0].cand_b["log_bpm"], math.log(150.0))
+
+            for bad_tol in (-0.01, math.nan, math.inf):
+                with self.assertRaisesRegex(
+                    ValueError, "bpm_log_tol must be finite and >= 0"
+                ):
+                    select_gate3_disagreements(
+                        idx_a,
+                        idx_b,
+                        n_items=1,
+                        bpm_log_tol=bad_tol,
+                        min_events=16,
+                    )
 
 
 if __name__ == "__main__":

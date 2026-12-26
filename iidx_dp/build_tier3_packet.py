@@ -56,10 +56,22 @@ class Gate3Disagreement:
     cand_a: dict[str, Any]
     cand_b: dict[str, Any]
     query_rec: dict[str, Any]
-    sim_a_on_a: float
-    sim_a_on_b: float
-    sim_b_on_a: float
-    sim_b_on_b: float
+    sim_a_on_a: float | None
+    sim_a_on_b: float | None
+    sim_b_on_a: float | None
+    sim_b_on_b: float | None
+
+
+def _validate_bpm_log_tol(bpm_log_tol: float | None) -> float | None:
+    if bpm_log_tol is None:
+        return None
+    try:
+        value = float(bpm_log_tol)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("bpm_log_tol must be finite and >= 0") from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("bpm_log_tol must be finite and >= 0")
+    return value
 
 
 def _resolve_corpus(corpus: Any) -> Any:
@@ -113,7 +125,7 @@ def _candidate_mask(
     index: Any,
     query_id: int,
     *,
-    bpm_log_tol: float,
+    bpm_log_tol: float | None,
     min_events: int,
 ) -> np.ndarray:
     recs = index.records
@@ -125,7 +137,7 @@ def _candidate_mask(
         mask &= np.asarray(index.song_groups) != query_song
     else:
         mask &= np.asarray(index.chart_idx_arr) != int(query_rec.get("chart_idx", -1))
-    if bpm_log_tol > 0.0:
+    if bpm_log_tol is not None:
         mask &= np.abs(index.log_bpm - float(index.log_bpm[int(query_id)])) <= float(bpm_log_tol)
     return mask
 
@@ -134,7 +146,7 @@ def _top1_candidate(
     index: Any,
     query_id: int,
     *,
-    bpm_log_tol: float,
+    bpm_log_tol: float | None,
     min_events: int,
 ) -> tuple[int | None, np.ndarray | None]:
     mask = _candidate_mask(index, query_id, bpm_log_tol=bpm_log_tol, min_events=min_events)
@@ -150,12 +162,12 @@ def _score_for_key(
     key_map: dict[tuple[Any, ...], int],
     scores: np.ndarray | None,
     rec: dict[str, Any],
-) -> float:
+) -> float | None:
     if scores is None:
-        return 0.0
+        return None
     pos = key_map.get(_passage_key(rec))
     if pos is None or pos < 0 or pos >= len(scores):
-        return 0.0
+        return None
     return float(scores[pos])
 
 
@@ -223,11 +235,12 @@ def select_gate3_disagreements(
     *,
     n_items: int = 40,
     seed: int = 42,
-    bpm_log_tol: float = 0.10,
+    bpm_log_tol: float | None = 0.10,
     min_events: int = 16,
     query_split: str = "val",
 ) -> tuple[list[Gate3Disagreement], dict[str, Any]]:
     """Select unique-song non-overlapping top-1 disagreements common to both indices."""
+    bpm_log_tol = _validate_bpm_log_tol(bpm_log_tol)
     recs_a = index_a.records
     recs_b = index_b.records
     if getattr(index_a, "meta", {}).get("corpus_fingerprint") != getattr(index_b, "meta", {}).get("corpus_fingerprint"):
@@ -283,10 +296,10 @@ def select_gate3_disagreements(
                 cand_a=rec_a,
                 cand_b=rec_b,
                 query_rec=query_rec,
-                sim_a_on_a=float(scores_a[top_a]) if scores_a is not None else 0.0,
+                sim_a_on_a=float(scores_a[top_a]) if scores_a is not None else None,
                 sim_a_on_b=_score_for_key(a_by_key, scores_a, rec_b),
                 sim_b_on_a=_score_for_key(b_by_key, scores_b, rec_a),
-                sim_b_on_b=float(scores_b[top_b]) if scores_b is not None else 0.0,
+                sim_b_on_b=float(scores_b[top_b]) if scores_b is not None else None,
             )
         )
 
@@ -353,24 +366,58 @@ def build_packet_from_indices(
     system_b_name: str | None = None,
     n_items: int = 40,
     seed: int = 42,
-    bpm_log_tol: float = 0.10,
+    bpm_log_tol: float | None = 0.10,
     min_events: int = 16,
     query_split: str = "val",
     mode: str = "two_hand",
     packet_id: str | None = None,
     px_per_sec: float = SVG_PX_PER_SEC,
     extra_key_meta: dict[str, Any] | None = None,
+    grid_checkpoint: Path | None = None,
+    device: str = "cpu",
 ) -> dict[str, Any]:
     """Build a blind Gate 3 2H packet comparing two `SearchIndex` objects on common queries."""
     if query_split == "test" or str(query_split).startswith("test"):
         raise PermissionError("Tier 3 packets must never use the sealed test split")
     if mode != "two_hand":
         raise ValueError("Gate 3 packets are 2H only; mode must be 'two_hand'")
+    bpm_log_tol = _validate_bpm_log_tol(bpm_log_tol)
     resolved_corpus = _resolve_corpus(corpus)
-    resolved_a = _resolve_index(index_a, resolved_corpus, "system_a")
-    resolved_b = _resolve_index(index_b, resolved_corpus, "system_b")
-    name_a = system_a_name or getattr(resolved_a, "name", "system_a")
-    name_b = system_b_name or getattr(resolved_b, "name", "system_b")
+    resolved_a = None
+    resolved_b = None
+    name_a = system_a_name
+    name_b = system_b_name
+    if name_a != "grid_fixed":
+        resolved_a = _resolve_index(index_a, resolved_corpus, "system_a")
+        name_a = name_a or getattr(resolved_a, "name", "system_a")
+    if name_b != "grid_fixed":
+        resolved_b = _resolve_index(index_b, resolved_corpus, "system_b")
+        name_b = name_b or getattr(resolved_b, "name", "system_b")
+    if not name_a or not name_b or name_a == name_b:
+        raise ValueError("system_a_name and system_b_name must be non-empty and distinct")
+    if name_a == "grid_fixed" or name_b == "grid_fixed":
+        if grid_checkpoint is None:
+            raise ValueError("grid_fixed comparison requires --grid-checkpoint")
+        from iidx_dp.eval_search import build_grid_passage_scorer
+
+        if name_b == "grid_fixed":
+            if resolved_a is None:
+                raise ValueError("grid_fixed requires an event SearchIndex for the other system")
+            resolved_b = build_grid_passage_scorer(
+                resolved_a,
+                corpus=resolved_corpus,
+                grid_checkpoint=Path(grid_checkpoint),
+                device=device,
+            )
+        else:
+            if resolved_b is None:
+                raise ValueError("grid_fixed requires an event SearchIndex for the other system")
+            resolved_a = build_grid_passage_scorer(
+                resolved_b,
+                corpus=resolved_corpus,
+                grid_checkpoint=Path(grid_checkpoint),
+                device=device,
+            )
 
     selected, stats = select_gate3_disagreements(
         resolved_a,
@@ -433,6 +480,9 @@ def build_packet_from_indices(
         "index_a_root": str(getattr(resolved_a, "root", "")),
         "index_b_root": str(getattr(resolved_b, "root", "")),
     }
+    if grid_checkpoint is not None:
+        key_meta["grid_checkpoint"] = str(grid_checkpoint)
+        key_meta["device"] = str(device)
     if extra_key_meta:
         key_meta.update(extra_key_meta)
 
@@ -480,6 +530,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bpm-log-tol", type=float, default=0.10, help="Max |Δlog BPM| for candidates (default: 0.10).")
     parser.add_argument("--min-events", type=int, default=16, help="Min active events per passage (default: 16).")
     parser.add_argument("--query-split", choices=("val", "all", "train", "train+val"), default="val")
+    parser.add_argument(
+        "--grid-checkpoint",
+        type=Path,
+        default=None,
+        help="Grid DPChartEncoder checkpoint required when a system name is 'grid_fixed'.",
+    )
+    parser.add_argument("--device", type=str, default="cpu", help="Torch device for grid scoring (default: cpu).")
     return parser.parse_args(argv)
 
 
@@ -499,6 +556,8 @@ def main(argv: list[str] | None = None) -> None:
         min_events=args.min_events,
         query_split=args.query_split,
         packet_id=args.packet_id,
+        grid_checkpoint=args.grid_checkpoint,
+        device=args.device,
     )
     print(json.dumps(report, indent=2))
 

@@ -56,10 +56,10 @@ class DisagreementPair:
     query_idx: int
     cand_a_idx: int
     cand_b_idx: int
-    sim_a_on_a: float
-    sim_a_on_b: float
-    sim_b_on_a: float
-    sim_b_on_b: float
+    sim_a_on_a: float | None
+    sim_a_on_b: float | None
+    sim_b_on_a: float | None
+    sim_b_on_b: float | None
 
 
 def utc_now_iso() -> str:
@@ -440,10 +440,18 @@ def write_tier3_packet(
                 "left_meta": spec_meta(left_spec),
                 "right_meta": spec_meta(right_spec),
                 "scores": {
-                    "sim_a_on_a": round(pair.sim_a_on_a, 5),
-                    "sim_a_on_b": round(pair.sim_a_on_b, 5),
-                    "sim_b_on_a": round(pair.sim_b_on_a, 5),
-                    "sim_b_on_b": round(pair.sim_b_on_b, 5),
+                    "sim_a_on_a": (
+                        None if pair.sim_a_on_a is None else round(pair.sim_a_on_a, 5)
+                    ),
+                    "sim_a_on_b": (
+                        None if pair.sim_a_on_b is None else round(pair.sim_a_on_b, 5)
+                    ),
+                    "sim_b_on_a": (
+                        None if pair.sim_b_on_a is None else round(pair.sim_b_on_a, 5)
+                    ),
+                    "sim_b_on_b": (
+                        None if pair.sim_b_on_b is None else round(pair.sim_b_on_b, 5)
+                    ),
                 },
             }
         )
