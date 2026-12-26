@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import math
 import unittest
 from unittest.mock import Mock, call
 
@@ -17,11 +18,13 @@ from iidx_dp.dp_readout import (
     DP_COORD_LAYERS,
     DP_EXPLICIT_DIM,
     DPReadoutCalibrator,
+    _group_features,
     _pool_hand_seq,
     dp_explicit_features,
     extract_dp_sequences,
     factorized_dp_similarity,
     fit_dp_readout_from_corpus,
+    grouped_event_log_rate,
 )
 from iidx_dp.hand_model import HandModel
 from iidx_dp.hand_readout import HandReadoutCalibrator
@@ -69,6 +72,30 @@ class DPReadoutTests(unittest.TestCase):
         np.testing.assert_allclose(held[16:18], [3 / 5, 3 / 5])
         np.testing.assert_array_equal(solo[18:22], 0)
         np.testing.assert_array_equal(dp_explicit_features(self.empty), 0)
+
+    def test_group_rate_uses_shared_250ms_floor(self) -> None:
+        times_ms = np.array([0.0, 10.0])
+        self.assertTrue(
+            math.isclose(
+                grouped_event_log_rate(times_ms),
+                math.log1p(4.0),
+                rel_tol=1e-12,
+            )
+        )
+        self.assertEqual(grouped_event_log_rate(np.array([0.0, 0.5])), 0.0)
+        for row in self.rows:
+            all_times = np.concatenate(
+                (
+                    row.hand_1p.visible_times_ms,
+                    row.hand_2p.visible_times_ms,
+                )
+            ).astype(np.float64)
+            self.assertEqual(
+                _group_features(row.hand_1p, row.hand_2p)[1],
+                grouped_event_log_rate(all_times),
+            )
+        with self.assertRaises(ValueError):
+            grouped_event_log_rate(np.array([0.0, np.nan]))
 
     def test_sync_boundaries_and_grouped_scratches(self) -> None:
         a, b = crop(0, 100, 200, 300), crop(0.5, 101, 218, 319)

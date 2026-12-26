@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,27 @@ DP_EXPLICIT_DIM = 24
 DEFAULT_DP_WEIGHTS = {"hand_pattern": 0.40, "dp_coord": 0.35, "dp_explicit": 0.25}
 DP_COORD_LAYERS = ("mid", "final")
 SeqPair = tuple[np.ndarray, np.ndarray]
+
+
+def grouped_event_log_rate(times_ms: np.ndarray) -> float:
+    """Return log1p grouped-event rate with a 250 ms effective span floor."""
+    times = np.asarray(times_ms, dtype=np.float64)
+    if times.ndim != 1:
+        raise ValueError("times_ms must be 1-D")
+    if not np.isfinite(times).all():
+        raise ValueError("times_ms must be finite")
+    if len(times) == 0:
+        return 0.0
+    times = np.sort(times)
+    groups = [float(times[0])]
+    for t in times[1:]:
+        if float(t) - groups[-1] > 0.5:
+            groups.append(float(t))
+    g_count = len(groups)
+    if g_count < 2:
+        return 0.0
+    span_s = max((groups[-1] - groups[0]) / 1000.0, 0.25)
+    return float(math.log1p((g_count - 1) / span_s))
 
 
 def _symmetric(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -49,9 +71,7 @@ def _group_features(a: HandInputs, b: HandInputs) -> tuple[float, float, float]:
         len(x) == len(y) == 1 and x != y for x, y in zip(sides, sides[1:])
     )
     intervals = len(times) - 1
-    rate = 0.0
-    if intervals > 0:
-        rate = np.log1p(intervals / max((times[-1] - times[0]) / 1000, 1e-3))
+    rate = grouped_event_log_rate(np.array([e[0] for e in events], dtype=np.float64))
     both = sum(len(s) == 2 for s in scratches) / max(len(times), 1)
     return alternations / max(intervals, 1), rate, both
 
@@ -219,13 +239,18 @@ class DPReadoutCalibrator:
 
 def fit_dp_readout_from_corpus(
     model: DPFusionModel, corpus: Corpus, *, coord_layer: str = "mid",
-    n_crops: int = 512, seed: int = 20261226,
+    n_crops: int | None = None, center_crops: int = 512,
+    seed: int = 20261226, device: str = "cpu",
 ) -> DPReadoutCalibrator:
     """Use DPSampler's positional IIDX DP10-12 train filter without masking."""
+    target_crops = center_crops if n_crops is None else n_crops
+    if target_crops < 1:
+        raise ValueError("crops must be positive")
+    model.to(device)
     sampler = DPSampler(corpus, "train", seed)
     rng = sampler.rng
     rows = []
-    for _ in range(n_crops * 16):
+    for _ in range(target_crops * 16):
         ev = corpus.events(int(rng.choice(sampler.indices)))
         if not len(ev):
             continue
@@ -239,7 +264,7 @@ def fit_dp_readout_from_corpus(
             rows.append(mask_dp(*crops, target_side=-1, task="none").inputs)
         except (TapConflictError, TiedTimestampError):
             continue
-        if len(rows) == n_crops:
+        if len(rows) == target_crops:
             break
     if not rows:
         raise RuntimeError("No valid train crops available to fit DP readout")

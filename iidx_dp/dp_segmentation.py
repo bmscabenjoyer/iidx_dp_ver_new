@@ -431,23 +431,8 @@ def extract_full_chart_sequences(
 
 
 def _unit_explicit_vector(dp: DPInputs, duration_ms: float) -> np.ndarray:
-    """Compute 24-dim explicit descriptor matching `dp_explicit_features` with a >=250 ms rate floor."""
-    vec = dp_explicit_features(dp).astype(np.float64, copy=True)
-    # Prevent 2-note zure bars (<250 ms span) from blowing up grouped-event rate.
-    times = sorted(
-        float(t)
-        for hand in (dp.hand_1p, dp.hand_2p)
-        for t in hand.visible_times_ms.tolist()
-    )
-    groups: list[float] = []
-    for t in times:
-        if not groups or t - groups[-1] > 0.5:
-            groups.append(t)
-    intervals = len(groups) - 1
-    if intervals > 0:
-        span_s = max((groups[-1] - groups[0]) / 1000.0, min(duration_ms / 1000.0, 0.25), 0.25)
-        vec[-2] = math.log1p(intervals / span_s)
-    return vec.astype(np.float32)
+    """Compute the exact 24-dim `dp_explicit_features` descriptor."""
+    return dp_explicit_features(dp).astype(np.float64, copy=True)
 
 
 def compute_unit_features(
@@ -520,7 +505,13 @@ def compute_unit_features(
         z_exp = np.clip((raw_e.astype(np.float64) - calibrator.explicit_mean) / calibrator.explicit_std, -5.0, 5.0)
         exp_mat[i] = _l2_normalize(z_exp)
 
-        rate_z = np.clip((math.log1p(ev_rate[i]) - calibrator.rate_mean) / calibrator.rate_std, -3.0, 3.0)
+        rate_z = float(
+            np.clip(
+                (float(raw_e[22]) - calibrator.rate_mean) / calibrator.rate_std,
+                -3.0,
+                3.0,
+            )
+        )
         bpm_z = np.clip(math.log(max(u.eff_bpm, 1.0) / 150.0) / 0.25, -3.0, 3.0)
         int_mat[i] = np.array([0.5 * rate_z, 0.5 * bpm_z], dtype=np.float64)
 
